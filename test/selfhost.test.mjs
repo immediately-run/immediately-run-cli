@@ -387,3 +387,18 @@ test('cache-zip: an unsafe payload name omits the self-host copy and writes noth
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Review 2-r2-0 on #68: a timeout while a file's BODY downloads (headers already in) on the
+// manifest path must name the file, like every other failure.
+test('fetch: a body that stalls after the headers is cut off and names its file URL', async () => {
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith('/bundle.json')) return { ok: false, status: 404, text: async () => '' };
+    if (url.endsWith('/manifest.json')) return { ok: true, status: 200, text: async () => JSON.stringify({ files: ['a.js'] }) };
+    return {
+      ok: true,
+      status: 200,
+      text: () => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason))),
+    };
+  };
+  await assert.rejects(fetchSelfHostPayload(VERSION_URL, fetchImpl, 50), new RegExp(`GET ${VERSION_URL}/a\\.js failed`));
+});

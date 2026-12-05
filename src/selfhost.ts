@@ -152,7 +152,11 @@ const fetchUnconfinedPayload = async (
       return {
         ok: response.ok,
         status: response.status,
-        body: () => response.text(),
+        // The body read is under the same signal; its failure names the URL too.
+        body: () =>
+          response.text().catch((e: unknown) => {
+            throw new Error(`GET ${url} failed (${(e as Error).message})`);
+          }),
       };
     } catch (e) {
       throw new Error(`GET ${url} failed (${(e as Error).message})`);
