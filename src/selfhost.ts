@@ -10,24 +10,20 @@
 // pin for the version (SDK_PACKAGING_SPEC §5.2) and seeds a compile only when its
 // `srcIntegrity` equals that pin; this side only records what it fetched.
 
-import { createHash } from "node:crypto";
+import { createHash } from 'node:crypto';
 
-import {
-  SELFHOST_DIR,
-  SIDECAR_DIR,
-  selfHostVersionUrl,
-} from "@immediately-run/platform-constants";
-import { concreteVersion, transformFile } from "@immediately-run/transpiler";
+import { SELFHOST_DIR, SIDECAR_DIR, selfHostVersionUrl } from '@immediately-run/platform-constants';
+import { concreteVersion, transformFile } from '@immediately-run/transpiler';
 
-import type { ArtifactIndex } from "./artifacts.js";
+import type { ArtifactIndex } from './artifacts.js';
 
 /** The self-hosted module the zip carries. One entry today; the index is keyed by name. */
-export const SELF_HOSTED_SDK = "@immediately-run/sdk";
+export const SELF_HOSTED_SDK = '@immediately-run/sdk';
 
 export const SELFHOST_SCHEMA_VERSION = 1;
 
 /** The SDK self-host bundle's file name and wire shape (`SDK_PACKAGING_SPEC` §5). */
-export const SELFHOST_BUNDLE_FILE = "bundle.json";
+export const SELFHOST_BUNDLE_FILE = 'bundle.json';
 
 export interface SelfHostFileEntry {
   /** `sha384-<base64>` of the source bytes the bundle carries for this file. */
@@ -39,7 +35,7 @@ export interface SelfHostFileEntry {
 
 export interface SelfHostIndex {
   schemaVersion: number;
-  toolchain: ArtifactIndex["toolchain"];
+  toolchain: ArtifactIndex['toolchain'];
   modules: Record<
     string,
     {
@@ -72,12 +68,18 @@ export const SELFHOST_FETCH_TIMEOUT_MS = 30_000;
  *  ~120 files): a polite client of GitHub Pages, and no throttled burst. */
 export const SELFHOST_FETCH_CONCURRENCY = 8;
 
+/**
+ * Whether a payload file name is safe to become a zip path: one or more `/`-separated
+ * segments of `[A-Za-z0-9._@+-]`, none of them `.` or `..`. The names come from the
+ * self-host origin, which this build does not trust (SDK_PACKAGING_SPEC §5.2.1 names its
+ * compromise as a threat): an absolute, empty, backslashed or climbing name would land a
+ * file outside `selfhost/<name>/<version>/` in the staging tree, the zip, or the runner.
+ */
+export const isSafePayloadRel = (rel: string): boolean =>
+  rel.split('/').every((seg) => /^[A-Za-z0-9._@+-]+$/.test(seg) && seg !== '.' && seg !== '..');
+
 /** `fn` over `items` with at most `limit` calls in flight; results in input order. */
-const mapLimited = async <T, R>(
-  items: readonly T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> => {
+const mapLimited = async <T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> => {
   const results = new Array<R>(items.length);
   let next = 0;
   const worker = async (): Promise<void> => {
@@ -86,9 +88,7 @@ const mapLimited = async <T, R>(
       results[ix] = await fn(items[ix]);
     }
   };
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, worker),
-  );
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return results;
 };
 
@@ -100,10 +100,7 @@ const mapLimited = async <T, R>(
  * default, which moves without this zip; a non-concrete declaration fails closed in the
  * sandbox. Neither gets a zip copy.
  */
-export const resolveSelfHostVersion = (
-  pkgJsonRaw: string,
-  name: string,
-): string | null => {
+export const resolveSelfHostVersion = (pkgJsonRaw: string, name: string): string | null => {
   let parsed: {
     dependencies?: Record<string, unknown>;
     peerDependencies?: Record<string, unknown>;
@@ -113,33 +110,42 @@ export const resolveSelfHostVersion = (
   } catch {
     return null;
   }
-  const declared =
-    parsed?.dependencies?.[name] ?? parsed?.peerDependencies?.[name];
-  if (typeof declared !== "string") return null;
+  const declared = parsed?.dependencies?.[name] ?? parsed?.peerDependencies?.[name];
+  if (typeof declared !== 'string') return null;
   return concreteVersion(declared) ?? null;
 };
 
 const isStringRecord = (value: unknown): value is Record<string, string> =>
-  typeof value === "object" &&
+  typeof value === 'object' &&
   value !== null &&
   !Array.isArray(value) &&
-  Object.values(value).every((v) => typeof v === "string");
+  Object.values(value).every((v) => typeof v === 'string');
 
 /**
  * Every published file of one self-hosted version, `manifest.json` included, keyed by
  * its path relative to the version dir. Uses the version's `bundle.json` when it has one
  * (SDK ≥ 0.94.0), else `manifest.json` and then each file it lists. Throws, with the URL,
- * on any failure: the caller omits the whole self-host copy rather than ship part of one.
+ * on any failure, a file name that fails `isSafePayloadRel` included: the caller omits
+ * the whole self-host copy rather than ship part of one.
  */
 export const fetchSelfHostPayload = async (
   versionUrl: string,
   fetchImpl: FetchLike,
   timeoutMs: number = SELFHOST_FETCH_TIMEOUT_MS,
 ): Promise<Record<string, string>> => {
+  const files = await fetchUnconfinedPayload(versionUrl, fetchImpl, timeoutMs);
+  const unsafe = Object.keys(files).find((rel) => !isSafePayloadRel(rel));
+  if (unsafe !== undefined) throw new Error(`${versionUrl} names an unsafe file path ${JSON.stringify(unsafe)}`);
+  return files;
+};
+
+const fetchUnconfinedPayload = async (
+  versionUrl: string,
+  fetchImpl: FetchLike,
+  timeoutMs: number = SELFHOST_FETCH_TIMEOUT_MS,
+): Promise<Record<string, string>> => {
   // One budget per request, covering the body read too; an abort rejects with its URL.
-  const request = async (
-    url: string,
-  ): Promise<{ ok: boolean; status: number; body: () => Promise<string> }> => {
+  const request = async (url: string): Promise<{ ok: boolean; status: number; body: () => Promise<string> }> => {
     const signal = AbortSignal.timeout(timeoutMs);
     try {
       const response = await fetchImpl(url, { signal });
@@ -166,14 +172,10 @@ export const fetchSelfHostPayload = async (
     try {
       bundle = JSON.parse(await bundleResponse.body());
     } catch (e) {
-      throw new Error(
-        `${bundleUrl} is not valid JSON (${(e as Error).message})`,
-      );
+      throw new Error(`${bundleUrl} is not valid JSON (${(e as Error).message})`);
     }
     if (bundle.schemaVersion !== 1 || !isStringRecord(bundle.files)) {
-      throw new Error(
-        `${bundleUrl} is not a schemaVersion 1 bundle of string files`,
-      );
+      throw new Error(`${bundleUrl} is not a schemaVersion 1 bundle of string files`);
     }
     return { ...bundle.files };
   }
@@ -182,25 +184,18 @@ export const fetchSelfHostPayload = async (
   }
 
   // No bundle for this version (SDK < 0.94.0): the manifest names the files.
-  const manifestRaw = await get("manifest.json");
+  const manifestRaw = await get('manifest.json');
   let listed: unknown;
   try {
     listed = (JSON.parse(manifestRaw) as { files?: unknown }).files;
   } catch (e) {
-    throw new Error(
-      `${versionUrl}/manifest.json is not valid JSON (${(e as Error).message})`,
-    );
+    throw new Error(`${versionUrl}/manifest.json is not valid JSON (${(e as Error).message})`);
   }
-  if (
-    !Array.isArray(listed) ||
-    !listed.every((f): f is string => typeof f === "string")
-  ) {
-    throw new Error(
-      `${versionUrl}/manifest.json has no "files" list of strings`,
-    );
+  if (!Array.isArray(listed) || !listed.every((f): f is string => typeof f === 'string')) {
+    throw new Error(`${versionUrl}/manifest.json has no "files" list of strings`);
   }
   const contents = await mapLimited(listed, SELFHOST_FETCH_CONCURRENCY, get);
-  const files: Record<string, string> = { "manifest.json": manifestRaw };
+  const files: Record<string, string> = { 'manifest.json': manifestRaw };
   listed.forEach((rel, ix) => {
     files[rel] = contents[ix];
   });
@@ -208,7 +203,7 @@ export const fetchSelfHostPayload = async (
 };
 
 export const sha384Integrity = (content: string): string =>
-  `sha384-${createHash("sha384").update(Buffer.from(content, "utf8")).digest("base64")}`;
+  `sha384-${createHash('sha384').update(Buffer.from(content, 'utf8')).digest('base64')}`;
 
 /**
  * The index and zip entries for one self-hosted version: its bytes as a `bundle.json`
@@ -222,7 +217,7 @@ export const emitSelfHost = async (input: {
   name: string;
   version: string;
   files: Record<string, string>;
-  toolchain: ArtifactIndex["toolchain"];
+  toolchain: ArtifactIndex['toolchain'];
 }): Promise<SelfHostEmission> => {
   const { name, version, toolchain } = input;
   const rels = Object.keys(input.files).sort();
@@ -233,27 +228,24 @@ export const emitSelfHost = async (input: {
   const versionDir = `${SELFHOST_DIR.slice(SIDECAR_DIR.length + 1)}/${name}/${version}`;
   const bundlePath = `${versionDir}/${SELFHOST_BUNDLE_FILE}`;
   const zipFiles = new Map<string, string>();
-  zipFiles.set(
-    `${SIDECAR_DIR}/${bundlePath}`,
-    JSON.stringify({ schemaVersion: 1, files: sorted }),
-  );
+  zipFiles.set(`${SIDECAR_DIR}/${bundlePath}`, JSON.stringify({ schemaVersion: 1, files: sorted }));
 
   const entries: Record<string, SelfHostFileEntry> = {};
   const skipped: { rel: string; reason: string }[] = [];
   for (const rel of rels) {
     // The sandbox registers exactly the `.js` files as modules (`isModule`); everything
     // else in the payload (manifest.json, package.json) is written, never compiled.
-    if (!rel.endsWith(".js")) continue;
+    if (!rel.endsWith('.js')) continue;
     const result = await transformFile({
       path: `/node_modules/${name}/${rel}`,
       code: sorted[rel],
     });
-    if ("error" in result) {
+    if ('error' in result) {
       skipped.push({ rel, reason: result.error.message });
       continue;
     }
-    if (!result.deps.every((d): d is string => typeof d === "string")) {
-      skipped.push({ rel, reason: "unresolvable-deps" });
+    if (!result.deps.every((d): d is string => typeof d === 'string')) {
+      skipped.push({ rel, reason: 'unresolvable-deps' });
       continue;
     }
     const out = `${versionDir}/transpiled/${rel}`;
@@ -286,11 +278,10 @@ export const emitSelfHost = async (input: {
  */
 export const buildSelfHost = async (
   pkgJsonRaw: string | null,
-  toolchain: ArtifactIndex["toolchain"],
+  toolchain: ArtifactIndex['toolchain'],
   fetchImpl: FetchLike,
 ): Promise<{ emission: SelfHostEmission | null; summary: string }> => {
-  if (pkgJsonRaw === null)
-    return { emission: null, summary: "none (no package.json at HEAD)" };
+  if (pkgJsonRaw === null) return { emission: null, summary: 'none (no package.json at HEAD)' };
   const version = resolveSelfHostVersion(pkgJsonRaw, SELF_HOSTED_SDK);
   if (version === null) {
     return {
@@ -300,14 +291,9 @@ export const buildSelfHost = async (
   }
   let files: Record<string, string>;
   try {
-    files = await fetchSelfHostPayload(
-      selfHostVersionUrl(SELF_HOSTED_SDK, version),
-      fetchImpl,
-    );
+    files = await fetchSelfHostPayload(selfHostVersionUrl(SELF_HOSTED_SDK, version), fetchImpl);
   } catch (e) {
-    console.warn(
-      `Warning: self-hosted ${SELF_HOSTED_SDK}@${version} omitted (${(e as Error).message})`,
-    );
+    console.warn(`Warning: self-hosted ${SELF_HOSTED_SDK}@${version} omitted (${(e as Error).message})`);
     return {
       emission: null,
       summary: `none (${SELF_HOSTED_SDK}@${version} fetch failed)`,
@@ -320,13 +306,9 @@ export const buildSelfHost = async (
     toolchain,
   });
   for (const { rel, reason } of emission.skipped) {
-    console.warn(
-      `Warning: self-host compile omitted for ${SELF_HOSTED_SDK}/${rel} (${reason})`,
-    );
+    console.warn(`Warning: self-host compile omitted for ${SELF_HOSTED_SDK}/${rel} (${reason})`);
   }
-  const skip = emission.skipped.length
-    ? ` (${emission.skipped.length} skipped)`
-    : "";
+  const skip = emission.skipped.length ? ` (${emission.skipped.length} skipped)` : '';
   return {
     emission,
     summary: `${SELF_HOSTED_SDK}@${version} — ${emission.fileCount} files, ${emission.compiledCount} compiled${skip}`,

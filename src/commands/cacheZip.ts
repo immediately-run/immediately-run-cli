@@ -213,6 +213,16 @@ const headLibraryArtifacts = (parsed: unknown): { rootName: string | null } | nu
   return { rootName: typeof name === 'string' && name.length > 0 ? name : null };
 };
 
+/** The root package.json as committed at HEAD, or `null` when HEAD has none. The one read
+ *  of it: the lockset and the self-host copy must describe the tree the zip carries. */
+const headPackageJsonRaw = (repo: string): string | null => {
+  try {
+    return git(repo, ['show', 'HEAD:package.json']);
+  } catch {
+    return null;
+  }
+};
+
 // Dependencies as committed at HEAD — the lockset must correspond to the tree
 // the zip carries (git archive HEAD), not the working directory.
 const headDependencies = (
@@ -223,10 +233,8 @@ const headDependencies = (
   libraryArtifacts: { rootName: string | null } | null;
   reason?: string;
 } => {
-  let raw: string;
-  try {
-    raw = git(repo, ['show', 'HEAD:package.json']);
-  } catch {
+  const raw = headPackageJsonRaw(repo);
+  if (raw === null) {
     return { deps: {}, registryResolved: [], libraryArtifacts: null, reason: 'no package.json at HEAD' };
   }
   let parsed: unknown;
@@ -768,13 +776,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
   let selfHostSummary = 'none (--no-artifacts)';
   let selfHost: SelfHostEmission | null = null;
   if (emission) {
-    let pkgJsonRaw: string | null = null;
-    try {
-      pkgJsonRaw = git(repo, ['show', 'HEAD:package.json']);
-    } catch {
-      pkgJsonRaw = null;
-    }
-    const built = await buildSelfHost(pkgJsonRaw, emission.index.toolchain, opts.selfHostFetch ?? fetch);
+    const built = await buildSelfHost(headPackageJsonRaw(repo), emission.index.toolchain, opts.selfHostFetch ?? fetch);
     selfHost = built.emission;
     selfHostSummary = built.summary;
   }
