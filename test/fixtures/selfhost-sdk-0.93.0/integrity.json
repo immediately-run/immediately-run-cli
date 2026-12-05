@@ -1,0 +1,8 @@
+{
+  "source": "immediately-run-sdk integrity/v0.93.0/integrity.json (origin/main), the host trust root",
+  "files": {
+    "boot.js": "sha384-vzkbEsCNXJhWQhnGoUo+y9QQR86681rNroZ2qlTZFnfAJuTYpkDuId2bkd8CeE87",
+    "version.js": "sha384-2rq9SMtkaZ1bIaLFqF6/XdFX44dSkAcoRp2rLOVjkqWum/VA35tS4SNVMQpoizzF",
+    "RoutingSpec.js": "sha384-ZKY16/dvKY+mvhE1Rjv6LSPz38n3u1AimKYyQ+Z+r27CBGvI8Z8H0tcV8gAy37uF"
+  }
+}

@@ -21,6 +21,7 @@ import {
   ARTIFACTS_DIR,
   MDX_METADATA_SIDECAR_PATH,
   PACKAGES_DIR,
+  SELFHOST_INDEX_PATH,
 } from '@immediately-run/platform-constants';
 import { rootRuntimeDependencies, type RootPackageShape } from '@immediately-run/transpiler';
 
@@ -60,6 +61,7 @@ import {
   resolvePackageDir,
 } from '../localPackageSource.js';
 import { pruneBundledPackages } from '../prunePackages.js';
+import { buildSelfHost, SELF_HOSTED_SDK, type FetchLike, type SelfHostEmission } from '../selfhost.js';
 import { scanCjsModule } from '../vendor/cjsScan/scan.js';
 import { transformFile } from '@immediately-run/transpiler';
 import {
@@ -145,6 +147,10 @@ export interface CacheZipOptions {
   // --no-artifacts turns it off too, and it stands down by itself for an app whose
   // imports this build cannot see whole.
   prunePackages?: boolean;
+  // How the zip-carried SDK copy is fetched (PRETRANSPILED_ARTIFACTS_SPEC §4.5, R3-1439).
+  // Tests inject a stub; the CLI uses the global `fetch`. The copy rides the artifact
+  // emission, so --no-artifacts omits it too.
+  selfHostFetch?: FetchLike;
 }
 
 export interface CacheZipResult {
@@ -168,6 +174,9 @@ export interface CacheZipResult {
   // Human-readable bundled-package outcome: "<n> packages, <bytes>", "omitted
   // (not requested)", or "omitted (<reason>)".
   bundledPackagesSummary: string;
+  // Human-readable zip-carried SDK outcome (§4.5): "<name>@<v> — <n> files, <m> compiled
+  // [(<k> skipped)]" or "none (<reason>)".
+  selfHostSummary: string;
   // The same two outcomes as data, for a caller that must decide on them rather than
   // print them: how many dependencies the committed package.json declares, and how
   // many packages were bundled (null when the bundle was omitted, for any reason).
@@ -633,9 +642,6 @@ const prunePackages = async (
   };
 };
 
-/** The one module every app resolves from the host rather than the lockset. */
-const SELF_HOSTED_SDK = '@immediately-run/sdk';
-
 /** A dependency range that is not a registry version: `github:o/r`, `o/r`, a URL, `file:`,
  *  an `npm:` alias. Anything with a scheme or an owner/repo shape. */
 const NON_REGISTRY_RANGE = /^(?:[a-z][a-z+.-]*:|[\w.-]+\/[\w.-]+)/i;
@@ -754,6 +760,25 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     );
   }
 
+  // 2a) The zip-carried self-hosted SDK (PRETRANSPILED_ARTIFACTS_SPEC §4.5, D-PTA-7;
+  //     R3-1439): the version the app pins, as bytes plus their mounted-path compile, so
+  //     the sandbox needs neither the per-file self-host fetch nor live Babel for it. It
+  //     rides the artifact emission (same toolchain stamp) and, like it, never fails the
+  //     build: any failure is a `none (...)` summary and today's zip.
+  let selfHostSummary = 'none (--no-artifacts)';
+  let selfHost: SelfHostEmission | null = null;
+  if (emission) {
+    let pkgJsonRaw: string | null = null;
+    try {
+      pkgJsonRaw = git(repo, ['show', 'HEAD:package.json']);
+    } catch {
+      pkgJsonRaw = null;
+    }
+    const built = await buildSelfHost(pkgJsonRaw, emission.index.toolchain, opts.selfHostFetch ?? fetch);
+    selfHost = built.emission;
+    selfHostSummary = built.summary;
+  }
+
   // 2b) Frontmatter content-collection sidecar (MDX_CONTENT_COLLECTIONS_SPEC §1.3) —
   //     on by default, opt out with --no-mdx-metadata. Independently failing: a bad
   //     frontmatter file is omitted-with-warning inside emitMdxMetadata, and the
@@ -794,6 +819,10 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
       for (const [out, content] of emission.files) {
         stage(`${ARTIFACTS_DIR}/${out}`, content);
       }
+    }
+    if (selfHost) {
+      stage(SELFHOST_INDEX_PATH, JSON.stringify(selfHost.index, null, 2));
+      for (const [path, content] of selfHost.zipFiles) stage(path, content);
     }
     // The frontmatter sidecar — only when it carries at least one entry (a repo with
     // no MDX frontmatter ships no sidecar; the runtime live-scans, finding nothing).
@@ -842,6 +871,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
         ? `${locksetSummaryAtResolve} + ${closedOver} closed over (CDN-injected helpers)`
         : locksetSummaryAtResolve,
     bundledPackagesSummary,
+    selfHostSummary,
     declaredDependencyCount: Object.keys(headDependencies(repo).deps).length,
     bundledPackageCount: packages ? packages.length : null,
   };
@@ -878,5 +908,6 @@ export const runCacheZip = async (args: ParsedArgs): Promise<number> => {
   console.log(`  mdx-metadata:  ${result.mdxMetadataSummary}`);
   console.log(`  lockset:       ${result.locksetSummary}`);
   console.log(`  bundled pkgs:  ${result.bundledPackagesSummary}`);
+  console.log(`  selfhost:      ${result.selfHostSummary}`);
   return 0;
 };
