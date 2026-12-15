@@ -38,7 +38,6 @@
 
 import * as http from 'node:http';
 import * as https from 'node:https';
-import type { Socket } from 'node:net';
 import { Readable } from 'node:stream';
 import { watch as fsWatch, statSync, createReadStream, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -52,6 +51,7 @@ import {
   stripRemoteCredentials,
 } from './git.js';
 import type { AgentBridge } from './bridge.js';
+import { isAllowedHost, LOOPBACK_HOSTS, listenTracked, readCappedBody } from './localServer.js';
 import {
   type LlmUpstream,
   resolveUpstreamTarget,
@@ -115,77 +115,9 @@ export interface DevServerHandle {
   close(): Promise<void>;
 }
 
-/** R3-422: how long a signal-initiated shutdown may take before the process is
- *  force-exited (teardown is normally instant; this is the wedge backstop). */
-export const SHUTDOWN_GRACE_MS = 2000;
-
-/**
- * R3-422: run a serve-forever command until SIGINT/SIGTERM, then close the
- * server and resolve the process exit code.
- *
- * WHY this exists — the old inline pattern
- * (`process.once('SIGTERM', () => handle.close().finally(resolve))`) made
- * `immediately.run dev` ignore a plain `kill`: the handler DID run, but
- * `http.Server.close()` only stops new connections and waits for in-flight ones
- * to finish — and `/watch`, `/debug`, and `/agent/pending` are never-ending
- * keep-alive SSE streams, so with a page attached the close callback never
- * fired, the promise never resolved, and the still-open sockets kept the event
- * loop (and the process) alive until a `kill -9`. The fix is two-part:
- * {@link startDevServer}'s `close()` now destroys in-flight connections so it
- * completes promptly, and this helper adds a bounded grace period — if teardown
- * still hangs past `graceMs` (or a second signal arrives), the process
- * force-exits instead of wedging.
- *
- * `forceExit` is injectable for tests; production callers use `process.exit`.
- */
-export const runUntilShutdown = (
-  handle: Pick<DevServerHandle, 'close'>,
-  options: {
-    graceMs?: number;
-    /** Extra teardown to run before the server closes (e.g. stop an MCP loop). */
-    onShutdown?: () => void;
-    forceExit?: (code: number) => void;
-  } = {},
-): Promise<number> => {
-  const graceMs = options.graceMs ?? SHUTDOWN_GRACE_MS;
-  const forceExit = options.forceExit ?? ((code: number) => process.exit(code));
-  return new Promise<number>((resolveExit) => {
-    let shuttingDown = false;
-    const shutdown = (): void => {
-      if (shuttingDown) {
-        // A second Ctrl-C / signal means "now": don't wait out the grace timer.
-        console.error('immediately.run: forced exit (second signal).');
-        forceExit(1);
-        return;
-      }
-      shuttingDown = true;
-      try {
-        options.onShutdown?.();
-      } catch {
-        /* teardown is best-effort on the way out */
-      }
-      // Wedge backstop: a hung teardown must not strand the process.
-      const timer = setTimeout(() => {
-        console.error(`immediately.run: teardown exceeded ${graceMs}ms; forcing exit.`);
-        forceExit(1);
-      }, graceMs);
-      timer.unref?.();
-      void handle.close().then(
-        () => {
-          clearTimeout(timer);
-          resolveExit(0);
-        },
-        () => {
-          clearTimeout(timer);
-          resolveExit(0);
-        },
-      );
-    };
-    // `on`, not `once`: the second signal must reach the force-exit branch.
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
-  });
-};
+// Shutdown and the shared listener guards live in localServer.ts (shared with
+// git-serve and local companions); re-exported here for existing importers.
+export { SHUTDOWN_GRACE_MS, runUntilShutdown, LOOPBACK_HOSTS, isAllowedHost } from './localServer.js';
 
 export interface TreeFile {
   path: string; // repo-relative, leading slash, '/'-separated
@@ -333,37 +265,6 @@ const CORS_MAX_AGE = '600';
 // Under a §9.1 tailnet bind the legitimate Host is instead the MagicDNS name, so
 // the caller passes that as `allowedHosts`; the rebinding defense is identical,
 // only the pinned name changes (lowercased entries — comparison is case-insensitive).
-export const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
-
-export const isAllowedHost = (
-  hostHeader: string | undefined,
-  localPort: number,
-  allowedHosts: ReadonlySet<string> = LOOPBACK_HOSTS,
-): boolean => {
-  if (!hostHeader) return false; // HTTP/1.1 requires Host; a missing one is suspect.
-  let host = hostHeader;
-  let port: string | undefined;
-  if (hostHeader.startsWith('[')) {
-    // IPv6 literal: [::1] or [::1]:port
-    const end = hostHeader.indexOf(']');
-    if (end === -1) return false;
-    host = hostHeader.slice(1, end);
-    const rest = hostHeader.slice(end + 1);
-    if (rest.startsWith(':')) port = rest.slice(1);
-    else if (rest.length > 0) return false;
-  } else {
-    const colon = hostHeader.lastIndexOf(':');
-    if (colon !== -1) {
-      host = hostHeader.slice(0, colon);
-      port = hostHeader.slice(colon + 1);
-    }
-  }
-  if (!allowedHosts.has(host.toLowerCase())) return false;
-  // A present port must match the accepting socket; absent port still pins host.
-  if (port !== undefined && port !== String(localPort)) return false;
-  return true;
-};
-
 /** The default `--origin`: the production site. */
 export const DEFAULT_ORIGIN = 'https://immediately.run';
 
@@ -411,61 +312,24 @@ const sendJson = (
   res.end(JSON.stringify(body));
 };
 
-// Read a capped JSON request body for the authenticated bridge POSTs. Rejects
-// (resolves to a typed error) past the byte cap so a hostile body can't grow
-// memory unbounded; the Host/Origin/token guard has already run.
-const readJsonBody = (
+// Read a capped JSON request body for the authenticated bridge POSTs; the
+// Host/Origin/token guard has already run.
+const readJsonBody = async (
   req: http.IncomingMessage,
   cap: number,
-): Promise<{ ok: true; value: unknown } | { ok: false; status: number; error: string }> =>
-  new Promise((resolve) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => {
-      size += c.length;
-      if (size > cap) {
-        resolve({ ok: false, status: 413, error: `body exceeds the ${cap}-byte cap` });
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      if (chunks.length === 0) return resolve({ ok: true, value: undefined });
-      try {
-        resolve({ ok: true, value: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
-      } catch {
-        resolve({ ok: false, status: 400, error: 'invalid JSON body' });
-      }
-    });
-    req.on('error', () => resolve({ ok: false, status: 400, error: 'request stream error' }));
-  });
-
-// Read a capped RAW request body (bytes, not parsed) for the `/llm` proxy — the
-// body is forwarded verbatim to the upstream, so it must not be re-serialized.
-const readRawBody = (
-  req: http.IncomingMessage,
-  cap: number,
-): Promise<{ ok: true; value: Buffer } | { ok: false; status: number; error: string }> =>
-  new Promise((resolve) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => {
-      size += c.length;
-      if (size > cap) {
-        resolve({ ok: false, status: 413, error: `body exceeds the ${cap}-byte cap` });
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => resolve({ ok: true, value: Buffer.concat(chunks) }));
-    req.on('error', () => resolve({ ok: false, status: 400, error: 'request stream error' }));
-  });
+): Promise<{ ok: true; value: unknown } | { ok: false; status: number; error: string }> => {
+  const body = await readCappedBody(req, cap);
+  if (!body.ok || body.value.length === 0) return body.ok ? { ok: true, value: undefined } : body;
+  try {
+    return { ok: true, value: JSON.parse(body.value.toString('utf8')) };
+  } catch {
+    return { ok: false, status: 400, error: 'invalid JSON body' };
+  }
+};
 
 // --- server -------------------------------------------------------------------
 
-export const startDevServer = (opts: DevServerOptions): Promise<DevServerHandle> => {
+export const startDevServer = async (opts: DevServerOptions): Promise<DevServerHandle> => {
   const root = path.resolve(opts.root);
   const inGitRepo = isGitRepo(root);
   const maxTreeEntries = opts.maxTreeEntries ?? MAX_TREE_ENTRIES;
@@ -686,7 +550,7 @@ export const startDevServer = (opts: DevServerOptions): Promise<DevServerHandle>
         return;
       }
       const cap = llm.maxBodyBytes ?? DEFAULT_LLM_BODY_BYTES;
-      void readRawBody(req, cap).then(async (parsed) => {
+      void readCappedBody(req, cap).then(async (parsed) => {
         if (!parsed.ok) {
           sendJson(res, parsed.status, { error: parsed.error }, cors);
           return;
@@ -921,40 +785,11 @@ export const startDevServer = (opts: DevServerOptions): Promise<DevServerHandle>
     ? https.createServer({ cert: opts.bind.cert, key: opts.bind.key }, handler)
     : http.createServer(handler);
 
-  // R3-422: track every live TCP connection so `close()` can destroy them.
-  // `http.Server.close()` alone only refuses NEW connections and waits for the
-  // in-flight ones to end — but the SSE routes (`/watch`, `/debug`,
-  // `/agent/pending`) hold never-ending keep-alive responses, so with a page
-  // attached the close callback never fires and the open sockets keep the event
-  // loop alive: this is exactly why `immediately.run dev` used to survive a
-  // plain SIGTERM until `kill -9`. ('connection' fires for both plain HTTP and
-  // the §9.1 TLS server — for TLS it delivers the raw TCP socket, which is the
-  // right thing to destroy.)
-  const sockets = new Set<Socket>();
-  server.on('connection', (socket: Socket) => {
-    sockets.add(socket);
-    socket.once('close', () => sockets.delete(socket));
-  });
-
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    // Loopback only (spec §8) unless a §9.1 tailnet bind is requested, in which
-    // case the tailnet interface IP — never 0.0.0.0, never reachable off-tailnet.
-    server.listen(opts.port, opts.bind ? opts.bind.address : '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : opts.port;
-      resolve({
-        server,
-        port,
-        close: () =>
-          new Promise<void>((res2, rej2) => {
-            server.close((e) => (e ? rej2(e) : res2()));
-            // Destroy in-flight connections (the SSE streams never end on their
-            // own); each route's `req.on('close')` handler then clears its
-            // heartbeat interval / fs watcher, so nothing else pins the loop.
-            for (const socket of sockets) socket.destroy();
-          }),
-      });
-    });
-  });
+  // Loopback only (spec §8) unless a §9.1 tailnet bind is requested, in which
+  // case the tailnet interface IP — never 0.0.0.0, never reachable off-tailnet.
+  // `close()` destroys in-flight connections (R3-422): the SSE routes never end
+  // on their own, and each route's `req.on('close')` then clears its heartbeat
+  // interval / fs watcher, so nothing else pins the loop.
+  const listening = await listenTracked(server, opts.port, opts.bind ? opts.bind.address : '127.0.0.1');
+  return { server, ...listening };
 };

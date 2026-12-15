@@ -293,6 +293,96 @@ git clone https://<machine>.<tailnet>.ts.net:7701/notes.git
 - On `localhost` these routes do not exist: the repository is on the same disk,
   so push to its path.
 
+## `companion`
+
+A local companion is a program on the user's computer whose typed methods an
+immediately.run app can call. The user approves them in the host's permission
+dialog: the host shows the methods the program offers, and the user can
+disconnect at any time (LOCAL_COMPANION_SPEC in the docs repo). Like `dev`, it
+is a local server that the hosted site reaches through its mediator page; it
+uses the same Host pinning, body caps and shutdown as `dev` and `git-serve`,
+with an encrypted, consent-gated wire instead of a bearer token.
+
+The quickest way to run one is a module with the methods and their handlers:
+
+```js
+// service.mjs
+import { CompanionRefusal } from '@immediately-run/cli/companion';
+
+const object = (properties) => ({
+  type: 'object', properties, required: Object.keys(properties), additionalProperties: false,
+});
+
+export const descriptor = {
+  schemaVersion: 1,
+  methods: [{
+    method: 'notes.read',
+    title: 'Read a note',
+    description: 'Read one note from the notes folder on this computer.',
+    paramsSchema: object({ name: { type: 'string' } }),
+    resultSchema: object({ text: { type: 'string' } }),
+  }],
+};
+
+export const handlers = {
+  async 'notes.read'({ name }, { signal }) {
+    if (name.includes('/')) throw new CompanionRefusal('invalid-params', 'A note name has no slashes');
+    return { text: await readNote(name, signal) };
+  },
+};
+```
+
+```bash
+# Inside a checkout of the app, with its commit pushed:
+immediately.run companion service.mjs --bundle /notes/ --open
+# Elsewhere, name the app explicitly:
+immediately.run companion service.mjs --repo you/notes-app --commit <40-hex sha> --bundle /notes/
+```
+
+The command prints a link (it carries a launch secret: keep it private). The
+link works once, within 5 minutes. The process exits when the user disconnects
+or on Ctrl-C. `--origin https://local.immediately.run` targets a local platform
+stack, and `--json` prints `{ url, origin }` for scripts.
+
+### As a library (`@immediately-run/cli/companion`)
+
+A program with its own command line, such as an installer with its own flags,
+calls the same code that the command does:
+
+```js
+import { createCompanion, openInBrowser, runUntilShutdown } from '@immediately-run/cli/companion';
+import { descriptor, handlers } from './service.mjs';
+
+const companion = await createCompanion({
+  descriptor,
+  handlers,
+  // The app the connection is for, pinned to an exact commit.
+  stage: { repository: 'you/notes-app', commit: '<40-hex sha>', bundlePath: '/notes/' },
+  // host: 'https://local.immediately.run', // for a local platform stack
+});
+
+console.log(companion.launchUrl); // carries the launch secret: show it only to the user
+openInBrowser(companion.launchUrl);
+// Exit on Ctrl-C, or once the launch expires or the user disconnects.
+await Promise.race([runUntilShutdown(companion), companion.ended]);
+```
+
+- Arguments are checked against `paramsSchema` before a handler runs, and
+  results against `resultSchema` before they leave. A handler that throws
+  `CompanionRefusal(code, message)` sends that refusal. Any other error reaches
+  the app as `unknown`, and `onError` receives it.
+- Each connection handles one invocation at a time. `signal` aborts when the
+  user disconnects.
+- For an action that changes something, ask the app to preview it first and
+  confirm the preview with `createApprovalStore()`, or in the terminal with
+  `confirmInTerminal()`.
+- To test without a browser, use `connectTestHost(launchUrl)`. It plays the
+  host's side of the protocol (describe, attach, invoke and disconnect).
+- `listenCompanion`, `makeCompanionWire` and the protocol constants are
+  exported for a companion that needs to manage the layer below.
+
+Needs Node.js 20 or later (global WebCrypto).
+
 ## Verify (the CI/deploy gate)
 
 `npm run verify` runs this repo's full CI gate in one command — `test` (build +

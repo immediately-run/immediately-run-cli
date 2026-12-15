@@ -9,6 +9,7 @@
 import { parseArgs } from './args.js';
 import { runAgent } from './commands/agent.js';
 import { runCacheZip } from './commands/cacheZip.js';
+import { runCompanion } from './commands/companion.js';
 import { runDev } from './commands/dev.js';
 import { runGitServe } from './commands/gitServe.js';
 import { runLlm } from './commands/llm.js';
@@ -20,6 +21,7 @@ import { runPreAuth } from './commands/preauth.js';
 const COMMANDS: Record<string, (args: ReturnType<typeof parseArgs>) => number | Promise<number>> = {
   agent: runAgent,
   'cache-zip': runCacheZip,
+  companion: runCompanion,
   dev: runDev,
   'git-serve': runGitServe,
   llm: runLlm,
@@ -34,6 +36,7 @@ Usage: immediately.run <command> [options]
 Commands:
   agent       Bridge a local Claude Code to the in-browser host (MCP over stdio)
   cache-zip   Build a cached repository zip (with a contribute manifest sidecar)
+  companion   Let an immediately.run app call methods on this computer, with the user's approval
   dev         Serve the current project to hosted immediately.run over localhost
   git-serve   Serve a directory of bare git repositories to hosted immediately.run
   llm         Localhost LLM proxy to a single configured upstream (local models)

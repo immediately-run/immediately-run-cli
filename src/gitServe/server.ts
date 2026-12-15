@@ -21,10 +21,10 @@
 
 import * as http from 'node:http';
 import * as https from 'node:https';
-import type { Socket } from 'node:net';
 import { realpathSync } from 'node:fs';
 
-import { LOOPBACK_HOSTS, admittedOrigins } from '../devServer.js';
+import { admittedOrigins } from '../devServer.js';
+import { LOOPBACK_HOSTS, listenTracked } from '../localServer.js';
 import { connectionLookup, type ConnectionScope } from './connections.js';
 import {
   MAX_COMMIT_BODY_BYTES,
@@ -564,7 +564,8 @@ export const startGitServe = (opts: GitServeOptions): Promise<GitServeHandle> =>
     });
   };
 
-  return new Promise((resolvePromise, reject) => {
+  // Option errors above throw synchronously; only listening is asynchronous.
+  const listen = async (): Promise<GitServeHandle> => {
     const server =
       tailnet?.cert !== undefined && tailnet.key !== undefined
         ? https.createServer({ cert: tailnet.cert, key: tailnet.key }, handler)
@@ -575,35 +576,23 @@ export const startGitServe = (opts: GitServeOptions): Promise<GitServeHandle> =>
     // `headersTimeout` still bounds a request's head, and an answer sent before
     // its body was read closes the connection (`handler`).
     if (tailnet !== undefined) server.requestTimeout = 0;
-    const sockets = new Set<Socket>();
-    server.on('connection', (socket) => {
-      sockets.add(socket);
-      socket.on('close', () => sockets.delete(socket));
-    });
-    server.once('error', reject);
-    server.listen(opts.port, tailnet ? tailnet.address : '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address !== null ? address.port : opts.port;
-      const endpoint = tailnet
-        ? `https://${tailnet.host.toLowerCase()}:${port}`
-        : `http://127.0.0.1:${port}`;
-      namespace = tailnet
-        ? gitServeNamespace({ kind: 'tailnet', origin: endpoint })
-        : gitServeNamespace({ kind: 'loopback', instanceId });
-      resolvePromise({
-        server,
-        port,
-        instanceId,
-        root,
-        endpoint,
-        namespace,
-        close: () =>
-          new Promise<void>((done) => {
-            server.close(() => done());
-            // Keep-alive connections would otherwise hold `close` open.
-            for (const socket of sockets) socket.destroy();
-          }),
-      });
-    });
-  });
+    // Keep-alive connections would otherwise hold `close` open: listenTracked
+    // destroys them.
+    const listening = await listenTracked(server, opts.port, tailnet ? tailnet.address : '127.0.0.1');
+    const port = listening.port;
+    const endpoint = tailnet ? `https://${tailnet.host.toLowerCase()}:${port}` : `http://127.0.0.1:${port}`;
+    namespace = tailnet
+      ? gitServeNamespace({ kind: 'tailnet', origin: endpoint })
+      : gitServeNamespace({ kind: 'loopback', instanceId });
+    return {
+      server,
+      port,
+      instanceId,
+      root,
+      endpoint,
+      namespace,
+      close: () => listening.close().catch(() => undefined),
+    };
+  };
+  return listen();
 };
