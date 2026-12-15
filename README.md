@@ -344,6 +344,43 @@ link works once, within 5 minutes. The process exits when the user disconnects
 or on Ctrl-C. `--origin https://local.immediately.run` targets a local platform
 stack, and `--json` prints `{ url, origin }` for scripts.
 
+### Connect the browser app
+
+Use the ordinary app and editor. The root `package.json` in this example has
+`"main": "notes/entry.ts"`. The CLI commit selects a compatible base. The host
+keeps the approved methods available to the stage across present/edit switches
+and edits to that program. The editor itself gets no grant. A page reload or
+change of program needs a new launch. Keep local policy in the handlers.
+
+Generate the browser code at build time, before committing the bundle. This is
+also how to keep the manifest in sync when you add a method:
+
+```js
+import { readFile, writeFile } from 'node:fs/promises';
+import { companionApp } from '@immediately-run/cli/companion';
+import { descriptor } from './service.mjs';
+
+const { request, source } = companionApp(descriptor);
+const pkg = JSON.parse(await readFile('package.json', 'utf8'));
+const config = pkg['immediately.run'] ??= {};
+(config.requests ??= {})['companion:invoke'] = request;
+await writeFile('package.json', JSON.stringify(pkg, null, 2) + '\n');
+await writeFile('notes/companion.mjs', source);
+```
+
+In the app, import the generated module with a relative path:
+
+```js
+import { invoke } from './companion.mjs';
+const { text } = await invoke('notes.read', { name: 'today' });
+```
+
+`invoke` checks the current offer and both schemas before sending arguments.
+The generated module has no npm imports, server handlers or launch credentials.
+If your bundle already contains a public descriptor, write `client` instead of
+`source` and call its `createCompanionClient(descriptor)` to obtain `invoke`.
+The local process still validates each request and controls any confirmations.
+
 ### As a library (`@immediately-run/cli/companion`)
 
 A program with its own command line, such as an installer with its own flags,

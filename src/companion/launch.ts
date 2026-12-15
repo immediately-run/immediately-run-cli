@@ -11,7 +11,7 @@ export interface CompanionStage {
   provider: 'github';
   /** `owner/repository`, lowercase owner as GitHub routes it. */
   repository: string;
-  /** The full 40-character commit the stage's source is verified against. */
+  /** The 40-character base revision of the editable app session. */
   commit: string;
   /** The bundle directory inside the repository, with leading and trailing `/`; `/` for the root. */
   bundlePath: string;
