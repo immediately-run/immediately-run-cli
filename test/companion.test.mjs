@@ -10,6 +10,7 @@ import { PassThrough } from 'node:stream';
 import {
   COMPANION_ROUTE,
   CompanionRefusal,
+  companionId,
   companionLaunchUrl,
   companionStage,
   confirmInTerminal,
@@ -224,6 +225,42 @@ test('the listener answers only the mediator, on the one route, with a sealed bo
     });
     assert.equal(preflight.status, 204);
     assert.equal(preflight.headers.get('access-control-allow-private-network'), 'true');
+  } finally {
+    await companion.close();
+  }
+});
+
+test('a sealed request is refused on replay, for another stage, with credentials, or before attach', async () => {
+  const companion = await start();
+  try {
+    const ir = JSON.parse(new URLSearchParams(new URL(companion.launchUrl).hash.slice(1)).get('ir-companion'));
+    const wire = await makeCompanionWire(ir.launchId, ir.secret);
+    const pinned = { provider: 'github', ...stage };
+    const mediator = 'https://immediately-run-devbridge.web.app';
+    const post = (body, headers = {}) =>
+      fetch(ir.origin + COMPANION_ROUTE, {
+        method: 'POST',
+        headers: { Origin: mediator, 'Content-Type': 'application/jose', ...headers },
+        body,
+      });
+    const seal = (kind, fields = {}, at = pinned) =>
+      wire.seal('request', { version: 1, requestId: companionId(), kind, stage: at, ...fields }, 32 * 1024);
+    const send = async (body) => {
+      const response = await post(body);
+      assert.equal(response.status, 200);
+      return wire.open('reply', await response.text(), 1024 * 1024);
+    };
+    const describe = await seal('describe');
+    assert.equal((await post(describe, { Authorization: 'Bearer synthetic' })).status, 403);
+    assert.equal((await send(describe)).ok, true);
+    assert.equal((await send(describe)).code, 'forbidden', 'a request id is used once');
+    assert.equal((await send(await seal('describe', {}, { ...pinned, bundlePath: '/sibling/' }))).code, 'forbidden');
+    const { offerId } = (await send(await seal('describe'))).data;
+    const grant = { offerId, connectionId: companionId() };
+    const early = await send(await seal('invoke', { ...grant, sequence: 1, method: 'inventory.count', params: { folder: 'a' } }));
+    assert.equal(early.code, 'forbidden', 'nothing runs before attach');
+    assert.equal((await send(await seal('attach', { ...grant, methods: ['inventory.count'] }))).ok, true);
+    assert.equal((await send(await seal('attach', { ...grant, methods: ['inventory.count'] }))).code, 'forbidden', 'one attach per offer');
   } finally {
     await companion.close();
   }
