@@ -34,3 +34,4 @@ export { makeCompanionWire, companionId } from './wire.js';
 export type { CompanionWire } from './wire.js';
 export { parseBoundedJSON } from './json.js';
 export * from './constants.js';
+export { companionApp } from './app.js';
