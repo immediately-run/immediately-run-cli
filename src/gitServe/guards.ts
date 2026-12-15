@@ -14,7 +14,7 @@
  * No path is in both classes: a repository name cannot contain a dot.
  *
  * These are NOT the dev server's guards. Two helpers are shared with it
- * (`isAllowedHost`, `admittedOrigins`); the order and the rules are this
+ * (`isPinnedHost` from localServer.ts, `admittedOrigins`); the order and the rules are this
  * file's own, and each difference is deliberate:
  *
  *  - the `Host` header must carry the port;
@@ -35,7 +35,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 
-import { isAllowedHost } from '../devServer.js';
+import { isPinnedHost } from '../localServer.js';
 
 export type RequestClass = 'browser' | 'git' | 'none';
 export type BrowserMethod = 'GET' | 'POST';
@@ -71,20 +71,8 @@ export const classify = (pathname: string, routes: RouteTable = READ_ROUTES): Re
   return 'none';
 };
 
-/** Host pinning with the port required (§10.1): the name must be one the server
- *  is bound as, and the port must be written and be the accepting socket's. */
-export const isPinnedHost = (
-  hostHeader: string | undefined,
-  localPort: number,
-  allowedHosts: ReadonlySet<string>,
-): boolean => {
-  if (!hostHeader) return false;
-  // `[::1]` alone and `name` alone carry no port; `[::1]:7701` and `name:7701` do.
-  const hasPort = hostHeader.startsWith('[')
-    ? /\]:\d+$/.test(hostHeader)
-    : /:\d+$/.test(hostHeader);
-  return hasPort && isAllowedHost(hostHeader, localPort, allowedHosts);
-};
+// Host pinning with the port required (§10.1) is shared with local companions.
+export { isPinnedHost } from '../localServer.js';
 
 /** Compares two secrets in time that does not depend on where they differ. */
 export const sameSecret = (presented: string, expected: string): boolean => {

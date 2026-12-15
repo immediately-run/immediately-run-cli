@@ -25,6 +25,8 @@ export type { CompanionValidators } from './validate.js';
 export { connectTestHost } from './testHost.js';
 export type { CompanionReply, TestHostConnection } from './testHost.js';
 export { openInBrowser } from '../openInBrowser.js';
+// Ctrl-C / SIGTERM handling shared with `dev`, `git-serve` and the `companion` command.
+export { runUntilShutdown } from '../localServer.js';
 // The protocol layer under createCompanion, for a companion that needs to own it.
 export { listenCompanion } from './server.js';
 export type { CompanionListener, ListenCompanionOptions } from './server.js';

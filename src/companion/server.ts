@@ -6,7 +6,7 @@
  * hands each admitted invocation to `invoke`. It knows nothing about any app.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { isPinnedHost, listenTracked, readCappedBody } from '../localServer.js';
 import {
   COMPANION_ROUTE,
   CONNECTION_TTL_MS,
@@ -20,6 +20,9 @@ import type { CompanionDescriptor } from './descriptor.js';
 import type { CompanionStage } from './launch.js';
 import { CompanionRefusal } from './refusal.js';
 import { companionId, companionSecret, isCompanionId, makeCompanionWire } from './wire.js';
+
+/** The one name the listener answers to (§4: a canonical `http://127.0.0.1:<port>` origin). */
+const COMPANION_HOSTNAMES: ReadonlySet<string> = new Set(['127.0.0.1']);
 
 type Kind = keyof typeof REPLY_LIMITS;
 type Reply = { ok: true; data: unknown } | { ok: false; code: string; message: string };
@@ -89,6 +92,12 @@ export const listenCompanion = async (options: ListenCompanionOptions): Promise<
   let expiryTimer: ReturnType<typeof setTimeout> | undefined;
   let resolveEnded!: () => void;
   const endedPromise = new Promise<void>((resolve) => (resolveEnded = resolve));
+  // `ended` settles once the listener has ended AND every reply in flight has been
+  // delivered, so a caller that exits on it never cuts off the disconnect reply.
+  let inFlight = 0;
+  const settleIfDone = () => {
+    if (ended && inFlight === 0) resolveEnded();
+  };
 
   const end = () => {
     if (ended) return;
@@ -96,8 +105,8 @@ export const listenCompanion = async (options: ListenCompanionOptions): Promise<
     connection?.abort.abort();
     connection = undefined;
     clearTimeout(expiryTimer);
-    resolveEnded();
     options.onClose?.();
+    settleIfDone();
   };
   const expireAt = (deadline: number) => {
     clearTimeout(expiryTimer);
@@ -181,12 +190,17 @@ export const listenCompanion = async (options: ListenCompanionOptions): Promise<
     }
   };
 
-  let host = '';
   const bodyLimit = Math.ceil((4 * REQUEST_LIMIT) / 3) + 1024;
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
+    inFlight++;
+    response.once('close', () => {
+      inFlight--;
+      settleIfDone();
+    });
     const reject = (status: number) => void response.writeHead(status).end();
+    // The exact Host, `127.0.0.1:<port>` (§4), then the mediator's Origin; no credential headers.
     if (
-      request.headers.host !== host ||
+      !isPinnedHost(request.headers.host, request.socket.localPort ?? -1, COMPANION_HOSTNAMES) ||
       request.headers.origin !== mediator ||
       request.headers.authorization !== undefined ||
       request.headers.cookie !== undefined
@@ -212,15 +226,9 @@ export const listenCompanion = async (options: ListenCompanionOptions): Promise<
     }
     if (request.method !== 'POST' || request.headers['content-type'] !== 'application/jose') return reject(405);
     try {
-      if (Number(request.headers['content-length']) > bodyLimit) return reject(413);
-      const chunks: Buffer[] = [];
-      let size = 0;
-      for await (const chunk of request as AsyncIterable<Buffer>) {
-        size += chunk.length;
-        if (size > bodyLimit) return reject(413);
-        chunks.push(chunk);
-      }
-      const input = await wire.open('request', Buffer.concat(chunks).toString('latin1'), REQUEST_LIMIT);
+      const sealed = await readCappedBody(request, bodyLimit);
+      if (!sealed.ok) return reject(sealed.status);
+      const input = await wire.open('request', sealed.value.toString('latin1'), REQUEST_LIMIT);
       if (exchanges >= EXCHANGE_LIMIT) {
         end();
         return reject(403);
@@ -249,21 +257,16 @@ export const listenCompanion = async (options: ListenCompanionOptions): Promise<
   const server = createServer({ headersTimeout: 5000, requestTimeout: 10_000 }, (request, response) => {
     void handle(request, response);
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const listening = await listenTracked(server, 0, '127.0.0.1');
   return {
-    origin: `http://${host}`,
+    origin: `http://127.0.0.1:${listening.port}`,
     launchId,
     secret,
     stage,
     ended: endedPromise,
     close: () => {
       end();
-      server.closeAllConnections?.();
-      return new Promise<void>((resolve) => server.close(() => resolve()));
+      return listening.close().catch(() => undefined);
     },
   };
 };

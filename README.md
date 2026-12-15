@@ -293,47 +293,78 @@ git clone https://<machine>.<tailnet>.ts.net:7701/notes.git
 - On `localhost` these routes do not exist: the repository is on the same disk,
   so push to its path.
 
-## Building a local companion (`@immediately-run/cli/companion`)
+## `companion`
 
 A local companion is a program on the user's computer whose typed methods an
 immediately.run app can call. The user approves them in the host's permission
 dialog: the host shows the methods the program offers, and the user can
-disconnect at any time (LOCAL_COMPANION_SPEC in the docs repo). The library
-handles the protocol: the encrypted wire, size and JSON bounds, sequence
-numbers, lifetimes, the mediator origin check and the launch link. You supply
-the methods and their handlers:
+disconnect at any time (LOCAL_COMPANION_SPEC in the docs repo). Like `dev`, it
+is a local server that the hosted site reaches through its mediator page; it
+uses the same Host pinning, body caps and shutdown as `dev` and `git-serve`,
+with an encrypted, consent-gated wire instead of a bearer token.
+
+The quickest way to run one is a module with the methods and their handlers:
 
 ```js
-import { createCompanion, CompanionRefusal, openInBrowser } from '@immediately-run/cli/companion';
+// service.mjs
+import { CompanionRefusal } from '@immediately-run/cli/companion';
 
 const object = (properties) => ({
   type: 'object', properties, required: Object.keys(properties), additionalProperties: false,
 });
 
+export const descriptor = {
+  schemaVersion: 1,
+  methods: [{
+    method: 'notes.read',
+    title: 'Read a note',
+    description: 'Read one note from the notes folder on this computer.',
+    paramsSchema: object({ name: { type: 'string' } }),
+    resultSchema: object({ text: { type: 'string' } }),
+  }],
+};
+
+export const handlers = {
+  async 'notes.read'({ name }, { signal }) {
+    if (name.includes('/')) throw new CompanionRefusal('invalid-params', 'A note name has no slashes');
+    return { text: await readNote(name, signal) };
+  },
+};
+```
+
+```bash
+# Inside a checkout of the app, with its commit pushed:
+immediately.run companion service.mjs --bundle /notes/ --open
+# Elsewhere, name the app explicitly:
+immediately.run companion service.mjs --repo you/notes-app --commit <40-hex sha> --bundle /notes/
+```
+
+The command prints a link (it carries a launch secret: keep it private). The
+link works once, within 5 minutes. The process exits when the user disconnects
+or on Ctrl-C. `--origin https://local.immediately.run` targets a local platform
+stack, and `--json` prints `{ url, origin }` for scripts.
+
+### As a library (`@immediately-run/cli/companion`)
+
+A program with its own command line, such as an installer with its own flags,
+calls the same code that the command does:
+
+```js
+import { createCompanion, openInBrowser, runUntilShutdown } from '@immediately-run/cli/companion';
+import { descriptor, handlers } from './service.mjs';
+
 const companion = await createCompanion({
-  descriptor: {
-    schemaVersion: 1,
-    methods: [{
-      method: 'notes.read',
-      title: 'Read a note',
-      description: 'Read one note from the notes folder on this computer.',
-      paramsSchema: object({ name: { type: 'string' } }),
-      resultSchema: object({ text: { type: 'string' } }),
-    }],
-  },
-  handlers: {
-    async 'notes.read'({ name }, { signal }) {
-      if (name.includes('/')) throw new CompanionRefusal('invalid-params', 'A note name has no slashes');
-      return { text: await readNote(name, signal) };
-    },
-  },
+  descriptor,
+  handlers,
   // The app the connection is for, pinned to an exact commit.
-  stage: { repository: 'you/notes-app', commit: '<40-hex sha>', bundlePath: '/' },
+  stage: { repository: 'you/notes-app', commit: '<40-hex sha>', bundlePath: '/notes/' },
   // host: 'https://local.immediately.run', // for a local platform stack
 });
 
-openInBrowser(companion.launchUrl); // the link carries the launch secret: don't log it
-await companion.ended;              // the launch expired, or the user disconnected
+console.log(companion.launchUrl); // carries the launch secret: show it only to the user
+openInBrowser(companion.launchUrl);
+// Exit on Ctrl-C, or once the launch expires or the user disconnects.
+await Promise.race([runUntilShutdown(companion), companion.ended]);
 ```
 
 - Arguments are checked against `paramsSchema` before a handler runs, and
