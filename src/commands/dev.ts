@@ -11,7 +11,7 @@
 
 import { existsSync, statSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { openInBrowser } from '../openInBrowser.js';
 import { basename, resolve } from 'node:path';
 
 import { startDevServer, runUntilShutdown, DEFAULT_ORIGIN, type DevServerOptions } from '../devServer.js';
@@ -294,20 +294,6 @@ export const buildRegionDeepLink = (
 ): string =>
   buildLocatorLink(origin, previewPath, endpoint, token) +
   `&ir-dev-region=${encodeURIComponent(region)}&ir-dev-source=${encodeURIComponent(source)}`;
-
-const openInBrowser = (url: string): void => {
-  const [cmd, args] =
-    process.platform === 'darwin'
-      ? ['open', [url] as string[]]
-      : process.platform === 'win32'
-        ? ['cmd', ['/c', 'start', '', url] as string[]]
-        : ['xdg-open', [url] as string[]];
-  try {
-    spawn(cmd, args, { stdio: 'ignore', detached: true }).unref();
-  } catch {
-    /* best effort */
-  }
-};
 
 export const runDev = async (args: ParsedArgs): Promise<number> => {
   if (args.flags.help || args.flags.h) {

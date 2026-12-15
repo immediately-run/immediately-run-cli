@@ -293,6 +293,65 @@ git clone https://<machine>.<tailnet>.ts.net:7701/notes.git
 - On `localhost` these routes do not exist: the repository is on the same disk,
   so push to its path.
 
+## Building a local companion (`@immediately-run/cli/companion`)
+
+A local companion is a program on the user's computer whose typed methods an
+immediately.run app can call. The user approves them in the host's permission
+dialog: the host shows the methods the program offers, and the user can
+disconnect at any time (LOCAL_COMPANION_SPEC in the docs repo). The library
+handles the protocol: the encrypted wire, size and JSON bounds, sequence
+numbers, lifetimes, the mediator origin check and the launch link. You supply
+the methods and their handlers:
+
+```js
+import { createCompanion, CompanionRefusal, openInBrowser } from '@immediately-run/cli/companion';
+
+const object = (properties) => ({
+  type: 'object', properties, required: Object.keys(properties), additionalProperties: false,
+});
+
+const companion = await createCompanion({
+  descriptor: {
+    schemaVersion: 1,
+    methods: [{
+      method: 'notes.read',
+      title: 'Read a note',
+      description: 'Read one note from the notes folder on this computer.',
+      paramsSchema: object({ name: { type: 'string' } }),
+      resultSchema: object({ text: { type: 'string' } }),
+    }],
+  },
+  handlers: {
+    async 'notes.read'({ name }, { signal }) {
+      if (name.includes('/')) throw new CompanionRefusal('invalid-params', 'A note name has no slashes');
+      return { text: await readNote(name, signal) };
+    },
+  },
+  // The app the connection is for, pinned to an exact commit.
+  stage: { repository: 'you/notes-app', commit: '<40-hex sha>', bundlePath: '/' },
+  // host: 'https://local.immediately.run', // for a local platform stack
+});
+
+openInBrowser(companion.launchUrl); // the link carries the launch secret: don't log it
+await companion.ended;              // the launch expired, or the user disconnected
+```
+
+- Arguments are checked against `paramsSchema` before a handler runs, and
+  results against `resultSchema` before they leave. A handler that throws
+  `CompanionRefusal(code, message)` sends that refusal. Any other error reaches
+  the app as `unknown`, and `onError` receives it.
+- Each connection handles one invocation at a time. `signal` aborts when the
+  user disconnects.
+- For an action that changes something, ask the app to preview it first and
+  confirm the preview with `createApprovalStore()`, or in the terminal with
+  `confirmInTerminal()`.
+- To test without a browser, use `connectTestHost(launchUrl)`. It plays the
+  host's side of the protocol (describe, attach, invoke and disconnect).
+- `listenCompanion`, `makeCompanionWire` and the protocol constants are
+  exported for a companion that needs to manage the layer below.
+
+Needs Node.js 20 or later (global WebCrypto).
+
 ## Verify (the CI/deploy gate)
 
 `npm run verify` runs this repo's full CI gate in one command — `test` (build +
