@@ -342,6 +342,31 @@ test('a package the CDN drops is filled in from node_modules', async () => {
   }
 });
 
+// The other lockset note: `react-refresh` is injected by the platform, so when the CDN drops it
+// the copy this CLI carries fills the gap, with no node_modules in the repo at all.
+test('a package the platform provides fills a gap, and its note stays off stdout', async () => {
+  const root = makeRepo(JSON.stringify({ dependencies: { react: '^19.0.0' } }));
+  const onStdout = [];
+  const onStderr = [];
+  const { log, warn } = console;
+  console.log = (...args) => onStdout.push(args.join(' '));
+  console.warn = (...args) => onStderr.push(args.join(' '));
+  try {
+    dropFromDepTree = 'react-refresh';
+    const result = await buildCacheZip(zipOpts(root));
+    assert.match(result.locksetSummary, /1 platform-provided by this CLI/);
+    assert.ok(
+      onStderr.some((line) => /platform-provided by this CLI: react-refresh@/.test(line)),
+      'the note is printed, and names the package',
+    );
+    assert.deepEqual(onStdout, [], 'a build writes no note to stdout (R3-1401)');
+  } finally {
+    Object.assign(console, { log, warn });
+    dropFromDepTree = undefined;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a stale same-name copy in the app tree does not shadow the platform copy', async () => {
   // Review round 4, with the cost that makes it more than a per-package nuisance: the CDN
   // fetch for bundled content is ALL-OR-NOTHING, so one package that falls through to a

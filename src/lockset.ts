@@ -80,11 +80,16 @@ export const cdnFailureReason = (err: unknown): string => {
 };
 
 /**
- * Every CDN request closes its connection. A build compiles synchronously for seconds between
+ * Every CDN request over HTTP/1.1 closes its connection. A build compiles synchronously for seconds between
  * its CDN requests, longer than a server keeps an idle connection (5 s for Node's own), and
  * while it does the process cannot notice the close: a request sent on the kept connection then
  * fails with `ECONNRESET` or `other side closed`, and the zip loses its lockset or its packages
  * (R3-1401). The parallel `/package/` requests each open a connection either way.
+ *
+ * Over HTTP/2 the header does nothing, and Node 26's `fetch` uses HTTP/2 where the server offers
+ * it. There the connection is kept, and what follows depends on the Node version: after a stall
+ * longer than the server's idle limit, 26.0.0 fails as above and 26.15.1 recovers. Node 24 and
+ * earlier use HTTP/1.1. (IR-159)
  */
 const cdnFetch = (url: string): Promise<Response> => fetch(url, { headers: { connection: 'close' } });
 
