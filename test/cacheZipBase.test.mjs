@@ -90,11 +90,13 @@ test("every sidecar blob entry's bytes are in the zip and hash-match (verifyZipB
   }
 });
 
-test('cache-zip prints the toolchain stamp it embedded (R3-843 — the build-side observable)', async () => {
+test('cache-zip prints the toolchain stamp it embedded (R3-843 — the build-side observable), on stderr', async () => {
   const root = makeRepo();
   const lines = [];
-  const orig = console.log;
-  console.log = (...a) => lines.push(a.join(' '));
+  const onStdout = [];
+  const { log, warn } = console;
+  console.warn = (...a) => lines.push(a.join(' '));
+  console.log = (...a) => onStdout.push(a.join(' '));
   try {
     // artifacts ON (the default), lockset off — hermetic: the transpile is local.
     await buildCacheZip({
@@ -107,12 +109,13 @@ test('cache-zip prints the toolchain stamp it embedded (R3-843 — the build-sid
       lockset: false,
     });
   } finally {
-    console.log = orig;
+    Object.assign(console, { log, warn });
     rmSync(root, { recursive: true, force: true });
   }
   const stamp = lines.find((l) => l.includes('toolchain stamp:'));
   assert.ok(stamp, 'the stamp line is printed');
   assert.match(stamp, /@immediately-run\/transpiler \d+\.\d+\.\d+ \(hash [0-9a-f]{12}…\), preset react/);
+  assert.deepEqual(onStdout, [], 'a build writes no note to stdout (R3-1401)');
 });
 
 test('cache-zip emits no artifact for a test file or a top-level scripts/ file (R3-1300)', async () => {

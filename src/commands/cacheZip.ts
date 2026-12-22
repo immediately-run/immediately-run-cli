@@ -32,6 +32,7 @@ import {
 } from '../manifest.js';
 import { closureFailureMessage, closureFindings } from '../closureConsistency.js';
 import {
+  cdnFailureReason,
   DEFAULT_CDN_ROOT,
   fetchBundledPackages,
   LOCKSET_CDN_VERSION,
@@ -311,7 +312,7 @@ const resolveLockset = async (
   try {
     fromCdn = await fetchDepTreeGuarded(dependencies, opts.cdnRoot);
   } catch (err) {
-    cdnError = err instanceof Error ? err.message : String(err);
+    cdnError = cdnFailureReason(err);
   }
 
   const local = resolveFromInstalledTree(repo, dependencies);
@@ -371,12 +372,15 @@ const resolveLockset = async (
   // this change, so a repo with no installed tree produces the same line it always did.
   const source =
     used.length === 1 ? used[0][1] : used.map(([n, , label]) => `${n} ${label}`).join(', ');
+  // These notes go to stderr, as this command's other notes and warnings do: stdout carries the
+  // result. (On stdout they also broke node's test runner, which reads its own messages there
+  // and mistakes a line starting `  ·` for one; R3-1401.)
   if (filled.length) {
     if (fromLocal.length) {
-      console.log(`  · lockset gaps filled from node_modules: ${fromLocal.map((r) => `${r.n}@${r.v}`).join(', ')}`);
+      console.warn(`  · lockset gaps filled from node_modules: ${fromLocal.map((r) => `${r.n}@${r.v}`).join(', ')}`);
     }
     if (fromPlatform.length) {
-      console.log(`  · platform-provided by this CLI: ${fromPlatform.map((r) => `${r.n}@${r.v}`).join(', ')}`);
+      console.warn(`  · platform-provided by this CLI: ${fromPlatform.map((r) => `${r.n}@${r.v}`).join(', ')}`);
     }
   }
   return {
@@ -509,7 +513,7 @@ const resolveBundledPackages = async (
         .join(', ') || 'nothing';
     outcome = { packages, summary: `${packages.length} packages, ${formatBytes(bytes)} (${source})` };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = cdnFailureReason(err);
     console.warn(`Warning: bundled packages omitted (${message})`);
     return { summary: `omitted (${message})` };
   }
@@ -763,7 +767,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     // runtime silently seeded 0. The CI log is the one record every zip build keeps,
     // so the stamp goes in it, in the same shape the runtime's boot line prints.
     const tc = emission.index.toolchain;
-    console.log(
+    console.warn(
       `  · toolchain stamp: ${tc.transpiler} ${tc.version} (hash ${tc.toolchainHash.slice(0, 12)}…), preset ${tc.preset}`,
     );
   }

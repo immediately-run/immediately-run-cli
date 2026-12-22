@@ -66,6 +66,29 @@ const isResolvedDependency = (value: unknown): value is ResolvedDependency => {
 };
 
 /**
+ * Why a CDN request failed, in words that name the failure. A request that never got an
+ * answer rejects with the bare message `fetch failed`; what happened (`ECONNREFUSED`, a
+ * socket the other side closed) is on the error's `cause`, so it is added here (R3-1401).
+ */
+export const cdnFailureReason = (err: unknown): string => {
+  if (!(err instanceof Error)) return String(err);
+  const cause: unknown = err.cause;
+  if (!(cause instanceof Error)) return err.message;
+  const { code } = cause as NodeJS.ErrnoException;
+  const named = [code && !cause.message.includes(code) ? code : '', cause.message].filter(Boolean).join(': ');
+  return named ? `${err.message} (${named})` : err.message;
+};
+
+/**
+ * Every CDN request closes its connection. A build compiles synchronously for seconds between
+ * its CDN requests, longer than a server keeps an idle connection (5 s for Node's own), and
+ * while it does the process cannot notice the close: a request sent on the kept connection then
+ * fails with `ECONNRESET` or `other side closed`, and the zip loses its lockset or its packages
+ * (R3-1401). The parallel `/package/` requests each open a connection either way.
+ */
+const cdnFetch = (url: string): Promise<Response> => fetch(url, { headers: { connection: 'close' } });
+
+/**
  * The RAW `/dep_tree/` answer — whatever the CDN could resolve, with no completeness
  * guard. Split out for R3-567: gap-filling needs the partial list, because the CDN
  * SILENTLY OMITS a package it cannot resolve rather than erroring, and that omission is
@@ -82,7 +105,7 @@ export const fetchDepTree = async (
 ): Promise<ResolvedDependency[]> => {
   const base = cdnRoot.endsWith('/') ? cdnRoot : `${cdnRoot}/`;
   const url = `${base}dep_tree/${encodeDepTreePayload(dependencies)}`;
-  const response = await fetch(url);
+  const response = await cdnFetch(url);
   if (!response.ok) {
     throw new Error(`dep_tree request failed: HTTP ${response.status}`);
   }
@@ -189,7 +212,7 @@ export const fetchBundledPackages = async (
   return Promise.all(
     resolved.map(async ({ n: name, v: version }) => {
       const key = encodePackageKey(name, version);
-      const response = await fetch(`${base}package/${key}`);
+      const response = await cdnFetch(`${base}package/${key}`);
       if (!response.ok) {
         throw new Error(`package fetch failed for ${name}@${version}: HTTP ${response.status}`);
       }
