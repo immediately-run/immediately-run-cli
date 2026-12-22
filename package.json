@@ -41,7 +41,8 @@
     "build": "tsc",
     "check:sidecar": "node scripts/check-sidecar-literal.mjs",
     "test": "npm run build && npm run check:sidecar && npm run check:platform-provided && npm run check:scanner-drift && npm run check:published && node --test test/*.test.mjs",
-    "verify": "npm run check:lock-version && npm test && npm run check:reproducible",
+    "lint": "eslint --max-warnings 0",
+    "verify": "npm run check:lock-version && npm run lint && npm test && npm run check:reproducible",
     "prepublishOnly": "npm run build",
     "check:scanner-drift": "node scripts/check-scanner-drift.mjs --self-test && node scripts/check-scanner-drift.mjs",
     "check:platform-provided": "node scripts/check-platform-provided.mjs --self-test && node scripts/check-platform-provided.mjs",
@@ -50,8 +51,11 @@
     "check:lock-version": "node scripts/check-lock-version.mjs --self-test && node scripts/check-lock-version.mjs"
   },
   "devDependencies": {
+    "@immediately-run/verify-checks": "0.11.0",
     "@types/node": "^22.0.0",
-    "typescript": "^5.6.0"
+    "eslint": "9.39.4",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "8.62.1"
   },
   "engines": {
     "node": ">=18"
