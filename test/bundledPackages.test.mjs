@@ -14,7 +14,9 @@ import {
   LOCKSET_CDN_VERSION,
   encodePackageKey,
   bundledPackageFilename,
+  cdnFailureReason,
   fetchBundledPackages,
+  fetchDepTree,
 } from '../dist/lockset.js';
 import { buildCacheZip } from '../dist/commands/cacheZip.js';
 
@@ -91,6 +93,52 @@ test('a per-package HTTP failure rejects (all-or-nothing)', async () => {
   );
 });
 
+// --- R3-1401: a connection the CDN has closed, and what a failure says -------
+
+// The server as a client that was busy past the idle limit finds it: a connection that has
+// answered once is gone. (The real close is a timer race; this is its outcome every time.)
+const withOneShotConnections = async (run) => {
+  const seen = new WeakSet();
+  const cdn = createServer((req, res) => {
+    if (seen.has(req.socket)) {
+      req.socket.destroy();
+      return;
+    }
+    seen.add(req.socket);
+    res.end(Buffer.from(encodeMsgPack(req.url.startsWith('/dep_tree/') ? RESOLVED : moduleFor(req.url))));
+  });
+  await new Promise((resolve) => cdn.listen(0, '127.0.0.1', resolve));
+  try {
+    await run(`http://127.0.0.1:${cdn.address().port}/`);
+  } finally {
+    cdn.closeAllConnections();
+    await new Promise((resolve) => cdn.close(resolve));
+  }
+};
+
+test('no CDN request rides on a connection an earlier one left open', async () => {
+  await withOneShotConnections(async (root) => {
+    assert.deepEqual(await fetchDepTree({ react: '^18.2.0' }, root), RESOLVED);
+    // Let the client take the connection back into its pool, as it has by the time a build asks.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal((await fetchBundledPackages(RESOLVED, root)).length, RESOLVED.length);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(await fetchDepTree({ react: '^18.2.0' }, root), RESOLVED);
+  });
+});
+
+test('a CDN failure names its cause', () => {
+  const failed = (cause) => cdnFailureReason(new TypeError('fetch failed', { cause }));
+  const withCode = (message, code) => Object.assign(new Error(message), { code });
+  assert.equal(failed(withCode('read ECONNRESET', 'ECONNRESET')), 'fetch failed (read ECONNRESET)');
+  assert.equal(failed(withCode('other side closed', 'UND_ERR_SOCKET')), 'fetch failed (UND_ERR_SOCKET: other side closed)');
+  // Every address refused: node's AggregateError has a code and no message.
+  assert.equal(failed(withCode('', 'ECONNREFUSED')), 'fetch failed (ECONNREFUSED)');
+  assert.equal(failed(undefined), 'fetch failed');
+  assert.equal(cdnFailureReason(new Error('HTTP 500')), 'HTTP 500');
+  assert.equal(cdnFailureReason('offline'), 'offline');
+});
+
 // --- integration: cache-zip --bundle-packages -------------------------------
 
 const makeRepo = () => {
@@ -163,6 +211,31 @@ test('--bundle-packages with --no-lockset omits packages (needs the resolved lis
     const result = await buildCacheZip(zipOpts(root, { bundlePackages: true, lockset: false }));
     assert.equal(result.bundledPackagesSummary, 'omitted (no lockset)');
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a refused connection is named in the lockset and the bundled-packages summaries (R3-1401)', async () => {
+  // `/dep_tree/` answers and `/package/` finds nobody listening, then neither does.
+  const gone = createServer();
+  await new Promise((resolve) => gone.listen(0, '127.0.0.1', resolve));
+  const refused = `http://127.0.0.1:${gone.address().port}/`;
+  await new Promise((resolve) => gone.close(resolve));
+  const treeOnly = createServer((_req, res) => {
+    res.end(Buffer.from(encodeMsgPack(RESOLVED)));
+    treeOnly.close();
+  });
+  const root = makeRepo();
+  try {
+    await new Promise((resolve) => treeOnly.listen(0, '127.0.0.1', resolve));
+    const lost = await buildCacheZip(zipOpts(root, { bundlePackages: true, cdnRoot: refused }));
+    assert.match(lost.locksetSummary, /^omitted \(the package CDN failed: fetch failed \(connect ECONNREFUSED /);
+    const half = await buildCacheZip(
+      zipOpts(root, { bundlePackages: true, cdnRoot: `http://127.0.0.1:${treeOnly.address().port}/` }),
+    );
+    assert.match(half.bundledPackagesSummary, /^omitted \(fetch failed \(connect ECONNREFUSED /);
+  } finally {
+    treeOnly.close(); // still open when the first assertion fails
     rmSync(root, { recursive: true, force: true });
   }
 });

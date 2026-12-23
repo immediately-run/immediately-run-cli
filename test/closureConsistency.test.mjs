@@ -204,6 +204,7 @@ let server;
 let cdnRoot;
 let moduleFor; // per-test content resolver over the CDN package key
 let depTree = RESOLVED; // per-test /dep_tree answer (R3-1337's cases swap it)
+let answered = []; // the CDN routes answered since the last `rejectsAfterCdn`
 
 // The /package/ key is base64(LOCKSET_CDN_VERSION(name@version)), so content
 // selectors must match on the DECODED key — a selector over the raw key never
@@ -212,6 +213,7 @@ const servesContent = (resolve) => (key) => resolve(key);
 
 before(async () => {
   server = createServer((req, res) => {
+    answered.push(req.url.split('/')[1]);
     if (req.url.startsWith('/dep_tree/')) {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
       res.end(Buffer.from(encodeMsgPack(depTree)));
@@ -257,6 +259,18 @@ const zipOpts = (root, extra = {}) => ({
   ...extra,
 });
 
+// A build that cannot reach the CDN omits its lockset and resolves, so "it did not reject" would
+// be read as the closure check missing something. Say which it was (R3-1401).
+const rejectsAfterCdn = async (build, message) => {
+  answered = [];
+  const outcome = await build().then(
+    () => null,
+    (err) => err,
+  );
+  assert.deepEqual([...new Set(answered)], ['dep_tree', 'package'], 'the build reached the fake CDN for both the tree and the content');
+  assert.match(outcome?.message ?? 'the build resolved', message);
+};
+
 test('end-to-end fail: content importing a package the resolution omits rejects the build', async () => {
   const root = makeRepo();
   try {
@@ -264,8 +278,8 @@ test('end-to-end fail: content importing a package the resolution omits rejects 
       Buffer.from(key, 'base64').toString('utf8').includes('react@')
         ? { f: { 'index.js': { c: '// react', d: ['prop-types'], t: false } }, m: [] }
         : { f: { 'index.js': { c: `// ${key}`, d: [], t: false } }, m: [] });
-    await assert.rejects(
-      buildCacheZip(zipOpts(root, { bundlePackages: true })),
+    await rejectsAfterCdn(
+      () => buildCacheZip(zipOpts(root, { bundlePackages: true })),
       /closure inconsistency: react@18\.3\.1 content imports prop-types, but the resolved dependency set does not include it/,
     );
   } finally {
@@ -290,8 +304,8 @@ test('a declared BUILD dependency is not exempt — only the self-hosted rail is
       Buffer.from(key, 'base64').toString('utf8').includes('react@')
         ? { f: { 'index.js': { c: '// react', d: ['vite'], t: false } }, m: [] }
         : { f: { 'index.js': { c: `// ${key}`, d: [], t: false } }, m: [] };
-    await assert.rejects(
-      buildCacheZip(zipOpts(root, { bundlePackages: true })),
+    await rejectsAfterCdn(
+      () => buildCacheZip(zipOpts(root, { bundlePackages: true })),
       /closure inconsistency: react@18\.3\.1 content imports vite, but the resolved dependency set does not include it/,
     );
   } finally {
@@ -435,8 +449,8 @@ test('R3-1337: an APP-declared package importing react in a repo without react s
       Buffer.from(key, 'base64').toString('utf8').includes('jose@')
         ? { f: { 'index.js': { c: '// jose', d: ['react'], t: false } }, m: [] }
         : batonContent(key));
-    await assert.rejects(
-      buildCacheZip(zipOpts(root, { bundlePackages: true })),
+    await rejectsAfterCdn(
+      () => buildCacheZip(zipOpts(root, { bundlePackages: true })),
       /closure inconsistency: jose@6\.2\.14 content imports react, but the resolved dependency set does not include it/,
     );
   } finally {
