@@ -14,7 +14,14 @@ import { PLATFORM_PACKAGES } from '@immediately-run/transpiler';
 import { buildCacheZip } from '../dist/commands/cacheZip.js';
 import { platformCopies } from '../dist/platformPackages.js';
 
-const REACT = { 'package.json': '{"name":"react"}', 'index.js': 'react();\n', 'README.md': '# react\n' };
+const REACT = {
+  ...Object.fromEntries(PLATFORM_PACKAGES.react.bootFiles.map((path) => [path, '// ' + path + '\n'])),
+  'package.json': '{"name":"react"}',
+  'index.js': `module.exports = process.env.NODE_ENV === 'production'
+    ? require('./cjs/react.production.js')
+    : require('./cjs/react.development.js');\n`,
+  'README.md': '# react\n',
+};
 const CORE_JS = { 'package.json': '{"name":"core-js"}', 'index.js': 'core();\n' };
 const version = (name) => PLATFORM_PACKAGES[name].version;
 const RESOLVED = [
@@ -56,7 +63,7 @@ before(async () => {
   ]);
   const integrity = (name) => `sha512-${createHash('sha512').update(npm.get(tarballUrl(name))).digest('base64')}`;
   table = {
-    react: { version: version('react'), integrity: integrity('react'), bootFiles: ['index.js'] },
+    react: { ...PLATFORM_PACKAGES.react, integrity: integrity('react') },
     'core-js': { version: version('core-js'), integrity: integrity('core-js') },
   };
   cdn = createServer((req, res) => {
@@ -86,10 +93,10 @@ test('a package loaded by file is carried as its boot files, and core-js as the 
     `react%40${version('react')}.npm.json`,
     `core-js%40${version('core-js')}.tgz`,
   ]);
-  const { 'package.json': manifest, 'index.js': index } = REACT;
+  const { 'README.md': readme, ...files } = REACT;
   assert.deepEqual(JSON.parse(new TextDecoder().decode(copies[0].bytes)), {
     schemaVersion: 1,
-    files: { 'package.json': manifest, 'index.js': index },
+    files,
   });
   assert.deepEqual(Buffer.from(copies[1].bytes), npm.get(tarballUrl('core-js')));
 });
@@ -139,6 +146,9 @@ test("the zip carries npm's bytes even when peers' CDN copies are unavailable", 
       `core-js@${version('core-js')}`,
     ]);
     assert.deepEqual(index.packages.map((p) => p.n), ['react-error-boundary', 'react-refresh']);
+    const { files } = JSON.parse(entry(result.outputPath, `packages/${index.pinned[0].path}`));
+    assert.equal(files['cjs/react.development.js'], '// cjs/react.development.js\n');
+    assert.equal(files['cjs/react.production.js'], '// cjs/react.production.js\n');
     assert.deepEqual(entry(result.outputPath, `packages/${index.pinned[1].path}`), npm.get(tarballUrl('core-js')));
     assert.match(result.bundledPackagesSummary, /; 2 carried as npm's own bytes, /);
     assert.equal(result.bundledPackageCount, 4);
