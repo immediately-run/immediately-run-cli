@@ -28,3 +28,14 @@ grove's `content/_layouts/hero.mdx` copied verbatim at two commits of
 The sidecar test feeds both to `emitMdxMetadata` and checks the two outcomes the sandbox's
 live scan gives for the same bytes (sandbox `src/bundler/frontmatterAdoption.test.ts`).
 Frozen: the point is those exact bytes, not grove's current file.
+
+## `okf-ga4/events_.md`
+
+`ga4/tables/events_.md` from Google's Open Knowledge Format sample bundles
+(`GoogleCloudPlatform/open-knowledge-format`), copied verbatim from the sandbox's
+`test-fixtures/okf-ga4/` (R3-1368, R3-1386). Licensed under the Apache License 2.0, included
+as `okf-ga4/LICENSE.txt`.
+
+A real plain-Markdown content page: YAML frontmatter with a nested map (`generated`) and a
+list of maps (`sources`). The sidecar test feeds it to `emitMdxMetadata`. Frozen: the point is
+those exact bytes, not the bundle's current file.
