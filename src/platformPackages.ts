@@ -12,7 +12,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { platformPackage, type PlatformPackage } from '@immediately-run/transpiler';
+import {
+  PLATFORM_PACKAGES,
+  pinPlatformPackages,
+  platformPackage,
+  type DepMap,
+  type PlatformPackage,
+} from '@immediately-run/transpiler';
 
 import { bundledPackageFilename, cdnFailureReason, type ResolvedDependency } from './lockset.js';
 
@@ -34,6 +40,26 @@ export interface PlatformCopy {
   path: string;
   /** The tarball, or `{ schemaVersion: 1, files: { path: text } }` of the files a boot reads. */
   bytes: Uint8Array;
+}
+
+/**
+ * What a boot of the app loads: its lockset, and the SDK's peers it does not declare, which
+ * the sandbox adds (`selfHostPeers.ts` there). A peer has the platform's version, unless the
+ * app declares the other of react and react-dom: then it follows that one. `excluded` is what
+ * the app's `browser` field leaves out.
+ */
+export function bootPackages(
+  declared: DepMap,
+  lockset: { dependencies: DepMap; resolved: readonly ResolvedDependency[] },
+  excluded: ReadonlySet<string>,
+): ResolvedDependency[] {
+  const peers: DepMap = {};
+  for (const [name, other] of [['react', 'react-dom'], ['react-dom', 'react']] as const) {
+    if (name in declared || excluded.has(name)) continue;
+    const followed = other in declared ? lockset.resolved.find((r) => r.n === other)?.v : undefined;
+    peers[name] = followed ?? PLATFORM_PACKAGES[name].version;
+  }
+  return pinPlatformPackages({ ...lockset.dependencies, ...peers }, lockset.resolved);
 }
 
 /** The boot files of an unpacked package, as the JSON the sandbox reads. */

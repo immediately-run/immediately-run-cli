@@ -23,7 +23,12 @@ import {
   PACKAGES_DIR,
   SELFHOST_INDEX_PATH,
 } from '@immediately-run/platform-constants';
-import { pinPlatformPackages, rootRuntimeDependencies, type RootPackageShape } from '@immediately-run/transpiler';
+import {
+  browserExcludedPackages,
+  pinPlatformPackages,
+  rootRuntimeDependencies,
+  type RootPackageShape,
+} from '@immediately-run/transpiler';
 
 import {
   MANIFEST_SCHEMA_VERSION,
@@ -61,7 +66,7 @@ import {
   resolveFromInstalledTree,
   resolvePackageDir,
 } from '../localPackageSource.js';
-import { platformCopies, type PlatformCopy } from '../platformPackages.js';
+import { bootPackages, platformCopies, type PlatformCopy } from '../platformPackages.js';
 import { pruneBundledPackages } from '../prunePackages.js';
 import { buildSelfHost, SELF_HOSTED_SDK, type FetchLike, type SelfHostEmission } from '../selfhost.js';
 import { scanCjsModule } from '../vendor/cjsScan/scan.js';
@@ -236,20 +241,22 @@ const headDependencies = (
   deps: DepMap;
   registryResolved: string[];
   libraryArtifacts: { rootName: string | null } | null;
+  browserExcluded: ReadonlySet<string>;
   reason?: string;
 } => {
   const raw = headPackageJsonRaw(repo);
   if (raw === null) {
-    return { deps: {}, registryResolved: [], libraryArtifacts: null, reason: 'no package.json at HEAD' };
+    return { deps: {}, registryResolved: [], libraryArtifacts: null, browserExcluded: new Set(), reason: 'no package.json at HEAD' };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { deps: {}, registryResolved: [], libraryArtifacts: null, reason: 'package.json at HEAD is not valid JSON' };
+    return { deps: {}, registryResolved: [], libraryArtifacts: null, browserExcluded: new Set(), reason: 'package.json at HEAD is not valid JSON' };
   }
   const registryResolved = headRegistryResolved(parsed);
   const libraryArtifacts = headLibraryArtifacts(parsed);
+  const browserExcluded = browserExcludedPackages(parsed as RootPackageShape);
   // R3-289: the lockset echo must be the SAME input DepMap the runtime computes
   // — including the root package's non-optional `peerDependencies` (the root of
   // a run has no consumer, so a peer is a runtime need there). The merge is the
@@ -257,14 +264,14 @@ const headDependencies = (
   // runtime's echo-match against this lockset holds.
   const deps = rootRuntimeDependencies(parsed as RootPackageShape);
   if (Object.keys(deps).length === 0) {
-    return { deps: {}, registryResolved, libraryArtifacts, reason: 'package.json has no dependencies' };
+    return { deps: {}, registryResolved, libraryArtifacts, browserExcluded, reason: 'package.json has no dependencies' };
   }
   for (const [name, range] of Object.entries(deps)) {
     if (typeof range !== 'string') {
-      return { deps: {}, registryResolved, libraryArtifacts, reason: `dependency ${name} has a non-string version` };
+      return { deps: {}, registryResolved, libraryArtifacts, browserExcluded, reason: `dependency ${name} has a non-string version` };
     }
   }
-  return { deps, registryResolved, libraryArtifacts };
+  return { deps, registryResolved, libraryArtifacts, browserExcluded };
 };
 
 /**
@@ -330,8 +337,8 @@ const resolveLockset = async (
   // (6.1.3 and 6.1.5), and `assertDependenciesResolved` was happy with both. The runtime
   // takes one of them; nothing says which. A name is resolved once, by the nearest source.
   // A package asked for at the platform's version is that version, as at boot (IR-150).
-  const resolved = pinPlatformPackages(dependencies, mergeResolved(fromCdn, local, platform));
-  const filled = resolved.slice(fromCdn.length);
+  const merged = mergeResolved(fromCdn, local, platform);
+  const resolved = pinPlatformPackages(dependencies, merged);
 
   try {
     // The SAME completeness guard the runtime applies. A gap neither source could fill
@@ -364,13 +371,19 @@ const resolveLockset = async (
   // "platform-provided by this CLI" — the same mislabel one level down, and exactly what
   // this reporting exists to prevent. `mergeResolved` keeps the winning record's identity,
   // so identity is what answers "which source won".
-  const platformRecords = new Set<ResolvedDependency>(platform);
-  const fromLocal = filled.filter((r) => !platformRecords.has(r));
-  const fromPlatform = filled.filter((r) => platformRecords.has(r));
+  // A record of no source is a pin, which overruled an answer or filled a gap (IR-150).
+  const from = (source: readonly ResolvedDependency[]): ResolvedDependency[] => {
+    const records = new Set(source);
+    return resolved.filter((r) => records.has(r));
+  };
+  const fromLocal = from(local);
+  const fromPlatform = from(platform);
+  const pinned = resolved.length - from(merged).length;
   const contributions: [number, string, string][] = [
-    [fromCdn.length, 'CDN', 'from the CDN'],
+    [from(fromCdn).length, 'CDN', 'from the CDN'],
     [fromLocal.length, 'node_modules', 'from node_modules'],
     [fromPlatform.length, 'platform-provided by this CLI', 'platform-provided by this CLI'],
+    [pinned, "at the platform's version", "at the platform's version"],
   ];
   const used = contributions.filter(([n]) => n > 0);
   // One source names itself; several are counted. `(CDN)` stays exactly as it read before
@@ -380,13 +393,11 @@ const resolveLockset = async (
   // These notes go to stderr, as this command's other notes and warnings do: stdout carries the
   // result. (On stdout they also broke node's test runner, which reads its own messages there
   // and mistakes a line starting `  ·` for one; R3-1401.)
-  if (filled.length) {
-    if (fromLocal.length) {
-      console.warn(`  · lockset gaps filled from node_modules: ${fromLocal.map((r) => `${r.n}@${r.v}`).join(', ')}`);
-    }
-    if (fromPlatform.length) {
-      console.warn(`  · platform-provided by this CLI: ${fromPlatform.map((r) => `${r.n}@${r.v}`).join(', ')}`);
-    }
+  if (fromLocal.length) {
+    console.warn(`  · lockset gaps filled from node_modules: ${fromLocal.map((r) => `${r.n}@${r.v}`).join(', ')}`);
+  }
+  if (fromPlatform.length) {
+    console.warn(`  · platform-provided by this CLI: ${fromPlatform.map((r) => `${r.n}@${r.v}`).join(', ')}`);
   }
   return {
     lockset: { cdnVersion: LOCKSET_CDN_VERSION, dependencies, resolved },
@@ -697,13 +708,12 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
   const defaultBranch = opts.defaultBranch || defaultBranchOf(repo, ref);
   const entries = treeEntries(repo);
   const { lockset, summary: locksetSummaryAtResolve } = await resolveLockset(repo, opts);
-  const platformNames = new Set(
-    lockset ? platformProvidedNames(headDependencies(repo).deps, lockset.dependencies) : [],
-  );
+  const { deps: declared, browserExcluded } = headDependencies(repo);
+  const platformNames = new Set(lockset ? platformProvidedNames(declared, lockset.dependencies) : []);
   // Select npm's verified copies before fetching or checking the legacy bundle: the
   // sandbox does not read the legacy form for these versions when the host pins them.
   const { copies, failures } = opts.bundlePackages && lockset
-    ? await (opts.platformCopies ?? platformCopies)(lockset.resolved)
+    ? await (opts.platformCopies ?? platformCopies)(bootPackages(declared, lockset, browserExcluded))
     : { copies: [], failures: [] };
   if (failures.length) {
     console.warn(`  · not carried as npm's own bytes, so fetched at boot: ${failures.join('; ')}`);
