@@ -32,6 +32,9 @@ jobs:
       - run: npm ci
       # R3-869 — the manifest↔lock version sync.
       - run: npm run check:lock-version
+      # IR-161: the type-aware lint rules (R3-1082). `--max-warnings 0` is in the script,
+      # and known violations are in the suppressions baseline, so any new one fails here.
+      - run: npm run lint
       - run: npm test
       - run: npm run build
       # The determinism proof the payload-parity gate rests on (R3-756) — a gate
