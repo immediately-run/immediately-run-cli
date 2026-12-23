@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encode as encodeMsgPack } from '@msgpack/msgpack';
-import { PLATFORM_CORE_JS_VERSION } from '@immediately-run/transpiler';
+import { PLATFORM_CORE_JS_VERSION, PLATFORM_PACKAGES } from '@immediately-run/transpiler';
 
 import {
   LOCKSET_CDN_VERSION,
@@ -33,8 +33,8 @@ test('computeInputDepMap augments react deps, filters build deps, sorts keys', (
   assert.deepEqual(result, {
     'core-js': PLATFORM_CORE_JS_VERSION,
     react: '^18.2.0',
-    'react-error-boundary': '^6.1.0',
-    'react-refresh': '^0.11.0',
+    'react-error-boundary': PLATFORM_PACKAGES['react-error-boundary'].version,
+    'react-refresh': PLATFORM_PACKAGES['react-refresh'].version,
     zod: '^3.0.0',
   });
   // Key order is sorted (matters for the encoded dep_tree URL).
@@ -57,7 +57,7 @@ test('computeInputDepMap strips registry-resolved modules from the CDN dep map',
   );
   assert.equal(result['@immediately-run/sdk'], undefined);
   assert.equal(result['react'], '^19.0.0');
-  assert.equal(result['react-error-boundary'], '^6.1.0');
+  assert.equal(result['react-error-boundary'], PLATFORM_PACKAGES['react-error-boundary'].version);
 });
 
 test('encodeDepTreePayload matches the runtime payload format', () => {
@@ -74,8 +74,8 @@ test('encodeDepTreePayload matches the runtime payload format', () => {
 const RESOLVED = [
   { n: 'react', v: '18.3.1', d: 0 },
   { n: 'core-js', v: PLATFORM_CORE_JS_VERSION, d: 0 },
-  { n: 'react-error-boundary', v: '6.1.0', d: 0 },
-  { n: 'react-refresh', v: '0.11.0', d: 0 },
+  { n: 'react-error-boundary', v: PLATFORM_PACKAGES['react-error-boundary'].version, d: 0 },
+  { n: 'react-refresh', v: PLATFORM_PACKAGES['react-refresh'].version, d: 0 },
 ];
 
 let server;
@@ -155,6 +155,8 @@ const sidecarOf = (zipPath) =>
     }),
   );
 
+// npm's own bytes of the platform's packages have their own test (platformPackages.test.mjs).
+const withoutPlatformCopies = async () => ({ copies: [], failures: [] });
 const zipOpts = (root, extra = {}) => ({
   repoPath: root,
   owner: 'o',
@@ -163,6 +165,7 @@ const zipOpts = (root, extra = {}) => ({
   defaultBranch: 'main',
   out: join(root, 'out.zip'),
   cdnRoot,
+  platformCopies: withoutPlatformCopies,
   ...extra,
 });
 

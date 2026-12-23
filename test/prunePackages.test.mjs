@@ -9,7 +9,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { encode as encodeMsgPack, decode as decodeMsgPack } from '@msgpack/msgpack';
-import { PLATFORM_CORE_JS_VERSION } from '@immediately-run/transpiler';
+import { PLATFORM_CORE_JS_VERSION, PLATFORM_PACKAGES } from '@immediately-run/transpiler';
 
 import { pruneBundledPackages, PLATFORM_SPECIFIERS } from '../dist/prunePackages.js';
 import { encodePackageKey, bundledPackageFilename } from '../dist/lockset.js';
@@ -261,8 +261,8 @@ const RESOLVED = [
   { n: 'dom', v: '1.0.0', d: 0 },
   { n: 'sched', v: '1.0.0', d: 1 },
   { n: 'core-js', v: PLATFORM_CORE_JS_VERSION, d: 0 },
-  { n: 'react-error-boundary', v: '6.1.0', d: 0 },
-  { n: 'react-refresh', v: '0.11.0', d: 0 },
+  { n: 'react-error-boundary', v: PLATFORM_PACKAGES['react-error-boundary'].version, d: 0 },
+  { n: 'react-refresh', v: PLATFORM_PACKAGES['react-refresh'].version, d: 0 },
 ];
 // The platform-injected packages get a manifest and an unreachable file too, so "never
 // pruned" is shown by a file that WOULD be demoted if the rule were missing.
@@ -316,6 +316,8 @@ const makeRepo = (files, pkg = { dependencies: { dom: '^1.0.0' } }) => {
   return root;
 };
 
+// npm's own bytes of the platform's packages have their own test (platformPackages.test.mjs).
+const withoutPlatformCopies = async () => ({ copies: [], failures: [] });
 const zipOpts = (root, extra = {}) => ({
   repoPath: root,
   owner: 'o',
@@ -324,6 +326,7 @@ const zipOpts = (root, extra = {}) => ({
   defaultBranch: 'main',
   out: join(root, 'out.zip'),
   cdnRoot,
+  platformCopies: withoutPlatformCopies,
   bundlePackages: true,
   ...extra,
 });

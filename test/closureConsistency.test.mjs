@@ -12,7 +12,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encode as encodeMsgPack } from '@msgpack/msgpack';
-import { PLATFORM_CORE_JS_VERSION } from '@immediately-run/transpiler';
+import { PLATFORM_CORE_JS_VERSION, PLATFORM_PACKAGES } from '@immediately-run/transpiler';
 
 import { bareDependencyName, closureFindings, closureFailureMessage } from '../dist/closureConsistency.js';
 import { encodePackageKey } from '../dist/lockset.js';
@@ -196,8 +196,8 @@ test('undecodable or non-module bytes are an import-source finding naming the pa
 const RESOLVED = [
   { n: 'react', v: '18.3.1', d: 0 },
   { n: 'core-js', v: PLATFORM_CORE_JS_VERSION, d: 0 },
-  { n: 'react-error-boundary', v: '6.1.0', d: 0 },
-  { n: 'react-refresh', v: '0.11.0', d: 0 },
+  { n: 'react-error-boundary', v: PLATFORM_PACKAGES['react-error-boundary'].version, d: 0 },
+  { n: 'react-refresh', v: PLATFORM_PACKAGES['react-refresh'].version, d: 0 },
 ];
 
 let server;
@@ -247,6 +247,8 @@ const makeRepo = () => {
   return root;
 };
 
+// npm's own bytes of the platform's packages have their own test (platformPackages.test.mjs).
+const withoutPlatformCopies = async () => ({ copies: [], failures: [] });
 const zipOpts = (root, extra = {}) => ({
   repoPath: root,
   owner: 'o',
@@ -255,6 +257,7 @@ const zipOpts = (root, extra = {}) => ({
   defaultBranch: 'main',
   out: join(root, 'out.zip'),
   cdnRoot,
+  platformCopies: withoutPlatformCopies,
   artifacts: false,
   ...extra,
 });
@@ -397,8 +400,8 @@ const BATON_PACKAGE_JSON = { dependencies: { jose: '^6.2.12' } };
 const BATON_TREE = [
   { n: 'core-js', v: PLATFORM_CORE_JS_VERSION, d: 0 },
   { n: 'jose', v: '6.2.14', d: 0 },
-  { n: 'react-error-boundary', v: '6.1.0', d: 0 },
-  { n: 'react-refresh', v: '0.11.0', d: 0 },
+  { n: 'react-error-boundary', v: PLATFORM_PACKAGES['react-error-boundary'].version, d: 0 },
+  { n: 'react-refresh', v: PLATFORM_PACKAGES['react-refresh'].version, d: 0 },
 ];
 const batonContent = (key) => {
   const id = Buffer.from(key, 'base64').toString('utf8');

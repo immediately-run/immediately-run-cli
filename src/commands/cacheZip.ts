@@ -23,7 +23,7 @@ import {
   PACKAGES_DIR,
   SELFHOST_INDEX_PATH,
 } from '@immediately-run/platform-constants';
-import { rootRuntimeDependencies, type RootPackageShape } from '@immediately-run/transpiler';
+import { pinPlatformPackages, rootRuntimeDependencies, type RootPackageShape } from '@immediately-run/transpiler';
 
 import {
   MANIFEST_SCHEMA_VERSION,
@@ -61,6 +61,7 @@ import {
   resolveFromInstalledTree,
   resolvePackageDir,
 } from '../localPackageSource.js';
+import { platformCopies, type PlatformCopy } from '../platformPackages.js';
 import { pruneBundledPackages } from '../prunePackages.js';
 import { buildSelfHost, SELF_HOSTED_SDK, type FetchLike, type SelfHostEmission } from '../selfhost.js';
 import { scanCjsModule } from '../vendor/cjsScan/scan.js';
@@ -152,6 +153,9 @@ export interface CacheZipOptions {
   // Tests inject a stub; the CLI uses the global `fetch`. The copy rides the artifact
   // emission, so --no-artifacts omits it too.
   selfHostFetch?: FetchLike;
+  // npm's own bytes of the platform's packages (`src/platformPackages.ts`, IR-150). Tests
+  // inject a stub; the CLI downloads them.
+  platformCopies?: typeof platformCopies;
 }
 
 export interface CacheZipResult {
@@ -325,7 +329,8 @@ const resolveLockset = async (
   // landing-page's tree, so a plain union emitted it twice, at two different versions
   // (6.1.3 and 6.1.5), and `assertDependenciesResolved` was happy with both. The runtime
   // takes one of them; nothing says which. A name is resolved once, by the nearest source.
-  const resolved = mergeResolved(fromCdn, local, platform);
+  // A package asked for at the platform's version is that version, as at boot (IR-150).
+  const resolved = pinPlatformPackages(dependencies, mergeResolved(fromCdn, local, platform));
   const filled = resolved.slice(fromCdn.length);
 
   try {
@@ -808,6 +813,24 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     bundledPackagesSummary += `; ${pruning.summary}`;
   }
 
+  // 2d) npm's own bytes replace the CDN's form of a package the host has hashes for (IR-150):
+  //     the sandbox reads no other. A package that is not at the platform's version stays.
+  const bundledPackageCount = packages ? packages.length : null;
+  let copies: PlatformCopy[] = [];
+  if (packages && packages.length) {
+    const platform = await (opts.platformCopies ?? platformCopies)(lockset!.resolved);
+    copies = platform.copies;
+    const replaced = new Set(copies.map((c) => c.name));
+    packages = packages.filter((p) => !replaced.has(p.name));
+    if (copies.length) {
+      const bytes = copies.reduce((sum, c) => sum + c.bytes.byteLength, 0);
+      bundledPackagesSummary += `; ${copies.length} carried as npm's own bytes, ${formatBytes(bytes)}`;
+    }
+    if (platform.failures.length) {
+      console.warn(`  · not carried as npm's own bytes, so fetched at boot: ${platform.failures.join('; ')}`);
+    }
+  }
+
   // 3) Append the sidecar (+ artifacts) under .immediately.run/ in one zip call, with
   //    paths passed sorted so the appended set is reproducible run-to-run.
   const staging = mkdtempSync(join(tmpdir(), 'cache-zip-'));
@@ -839,9 +862,11 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     // index keyed by the CDN key (so the consume side can match a `fetchModule` hit)
     // and the in-zip path. Under the .immediately.run/ allowlist (extra-entry rule + diff
     // exclusion already cover it).
-    if (packages && packages.length) {
+    if (packages && bundledPackageCount) {
+      // Listed apart, because a sandbox that predates npm's form would take it for the CDN's.
       const index = {
         cdnVersion: lockset!.cdnVersion,
+        pinned: copies.map(({ name, version, path }) => ({ n: name, v: version, path })),
         packages: packages.map((p) => ({
           n: p.name,
           v: p.version,
@@ -850,6 +875,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
         })),
       };
       stage(`${PACKAGES_DIR}/index.json`, JSON.stringify(index, null, 2));
+      for (const copy of copies) stage(`${PACKAGES_DIR}/${copy.path}`, copy.bytes);
       for (const p of packages) {
         stage(`${PACKAGES_DIR}/${bundledPackageFilename(p.name, p.version)}.msgpack`, p.bytes);
       }
@@ -879,7 +905,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     bundledPackagesSummary,
     selfHostSummary,
     declaredDependencyCount: Object.keys(headDependencies(repo).deps).length,
-    bundledPackageCount: packages ? packages.length : null,
+    bundledPackageCount,
   };
 };
 
