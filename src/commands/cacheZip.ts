@@ -402,6 +402,7 @@ const resolveBundledPackages = async (
   lockset: RepoManifest['lockset'] | undefined,
   repo: string,
   platformNames: ReadonlySet<string> = new Set(),
+  copies: readonly PlatformCopy[] = [],
 ): Promise<{ packages?: BundledPackage[]; summary: string; closedOver?: number }> => {
   if (!opts.bundlePackages) {
     return { summary: 'omitted (not requested)' };
@@ -418,8 +419,10 @@ const resolveBundledPackages = async (
   const peersOf = new Map<string, Set<string>>();
   const needCdn: typeof lockset.resolved = [];
   const localRefusals: string[] = [];
+  const copied = new Set(copies.map(({ name, version }) => encodePackageKey(name, version)));
   for (const entry of lockset.resolved) {
     const { n: name, v: version } = entry;
+    if (copied.has(encodePackageKey(name, version))) continue;
     // Same two roots as the lockset, and in the same order: the app's tree answers for
     // what the app declared, ours only for what the platform injected. A package resolved
     // from one and versioned from the other would be a silent substitution, so the root
@@ -697,7 +700,15 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
   const platformNames = new Set(
     lockset ? platformProvidedNames(headDependencies(repo).deps, lockset.dependencies) : [],
   );
-  const bundled = await resolveBundledPackages(opts, lockset, repo, platformNames);
+  // Select npm's verified copies before fetching or checking the legacy bundle: the
+  // sandbox does not read the legacy form for these versions when the host pins them.
+  const { copies, failures } = opts.bundlePackages && lockset
+    ? await (opts.platformCopies ?? platformCopies)(lockset.resolved)
+    : { copies: [], failures: [] };
+  if (failures.length) {
+    console.warn(`  · not carried as npm's own bytes, so fetched at boot: ${failures.join('; ')}`);
+  }
+  const bundled = await resolveBundledPackages(opts, lockset, repo, platformNames, copies);
   const { closedOver = 0 } = bundled;
   let { packages, summary: bundledPackagesSummary } = bundled;
 
@@ -813,22 +824,10 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     bundledPackagesSummary += `; ${pruning.summary}`;
   }
 
-  // 2d) npm's own bytes replace the CDN's form of a package the host has hashes for (IR-150):
-  //     the sandbox reads no other. A package that is not at the platform's version stays.
-  const bundledPackageCount = packages ? packages.length : null;
-  let copies: PlatformCopy[] = [];
-  if (packages && packages.length) {
-    const platform = await (opts.platformCopies ?? platformCopies)(lockset!.resolved);
-    copies = platform.copies;
-    const replaced = new Set(copies.map((c) => c.name));
-    packages = packages.filter((p) => !replaced.has(p.name));
-    if (copies.length) {
-      const bytes = copies.reduce((sum, c) => sum + c.bytes.byteLength, 0);
-      bundledPackagesSummary += `; ${copies.length} carried as npm's own bytes, ${formatBytes(bytes)}`;
-    }
-    if (platform.failures.length) {
-      console.warn(`  · not carried as npm's own bytes, so fetched at boot: ${platform.failures.join('; ')}`);
-    }
+  const bundledPackageCount = packages || copies.length ? (packages?.length ?? 0) + copies.length : null;
+  if (copies.length) {
+    const bytes = copies.reduce((sum, c) => sum + c.bytes.byteLength, 0);
+    bundledPackagesSummary += `; ${copies.length} carried as npm's own bytes, ${formatBytes(bytes)}`;
   }
 
   // 3) Append the sidecar (+ artifacts) under .immediately.run/ in one zip call, with
@@ -862,12 +861,12 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     // index keyed by the CDN key (so the consume side can match a `fetchModule` hit)
     // and the in-zip path. Under the .immediately.run/ allowlist (extra-entry rule + diff
     // exclusion already cover it).
-    if (packages && bundledPackageCount) {
+    if (bundledPackageCount) {
       // Listed apart, because a sandbox that predates npm's form would take it for the CDN's.
       const index = {
         cdnVersion: lockset!.cdnVersion,
         pinned: copies.map(({ name, version, path }) => ({ n: name, v: version, path })),
-        packages: packages.map((p) => ({
+        packages: (packages ?? []).map((p) => ({
           n: p.name,
           v: p.version,
           key: p.key,
@@ -876,7 +875,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
       };
       stage(`${PACKAGES_DIR}/index.json`, JSON.stringify(index, null, 2));
       for (const copy of copies) stage(`${PACKAGES_DIR}/${copy.path}`, copy.bytes);
-      for (const p of packages) {
+      for (const p of packages ?? []) {
         stage(`${PACKAGES_DIR}/${bundledPackageFilename(p.name, p.version)}.msgpack`, p.bytes);
       }
     }

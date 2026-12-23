@@ -29,6 +29,7 @@ let table;
 let npm;
 let cdn;
 let cdnRoot;
+const unavailableCdnCopies = [];
 
 const pack = (name, files) => {
   for (const [rel, content] of Object.entries(files)) {
@@ -59,6 +60,14 @@ before(async () => {
     'core-js': { version: version('core-js'), integrity: integrity('core-js') },
   };
   cdn = createServer((req, res) => {
+    if (req.url.startsWith('/package/')) {
+      const key = Buffer.from(decodeURIComponent(req.url.slice('/package/'.length)), 'base64').toString();
+      if (key.includes('(react@') || key.includes('(core-js@')) {
+        unavailableCdnCopies.push(key);
+        res.writeHead(404).end();
+        return;
+      }
+    }
     res.end(Buffer.from(encodeMsgPack(req.url.startsWith('/dep_tree/') ? RESOLVED : { f: {}, m: [] })));
   });
   await new Promise((resolve) => cdn.listen(0, '127.0.0.1', resolve));
@@ -117,7 +126,7 @@ const makeRepo = (dependencies) => {
 };
 const entry = (zip, path) => execFileSync('unzip', ['-p', zip, `.immediately.run/${path}`]);
 
-test("the zip lists npm's bytes apart, and drops the CDN's form of the same package", async () => {
+test("the zip carries npm's bytes even when peers' CDN copies are unavailable", async () => {
   const root = makeRepo({ react: version('react') });
   try {
     const result = await buildCacheZip({
@@ -133,6 +142,7 @@ test("the zip lists npm's bytes apart, and drops the CDN's form of the same pack
     assert.deepEqual(entry(result.outputPath, `packages/${index.pinned[1].path}`), npm.get(tarballUrl('core-js')));
     assert.match(result.bundledPackagesSummary, /; 2 carried as npm's own bytes, /);
     assert.equal(result.bundledPackageCount, 4);
+    assert.deepEqual(unavailableCdnCopies, []);
     // The CDN answered react-error-boundary 6.0.0 for an exact request; the lockset holds the request.
     const { lockset } = JSON.parse(entry(result.outputPath, 'contribute-manifest.json'));
     assert.equal(lockset.resolved.find((d) => d.n === 'react-error-boundary').v, version('react-error-boundary'));
