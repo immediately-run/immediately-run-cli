@@ -109,7 +109,7 @@ Options:
   --out <path>              Output zip path
                             (default: <repo>/public/cached_repositories/<owner>/<repo>/<ref>.zip)
   --no-artifacts            Skip emitting pre-transpiled artifacts (source-only zip)
-  --no-mdx-metadata         Skip emitting the MDX frontmatter sidecar
+  --no-mdx-metadata         Skip emitting the frontmatter sidecar (.mdx and .md)
   --no-lockset              Skip embedding the resolved-dependency lockset
   --bundle-packages         Bundle resolved dependency CONTENT into the zip
                             (R3-49a; opt-in, requires the lockset)
@@ -134,7 +134,7 @@ export interface CacheZipOptions {
   artifacts?: boolean;
   // Frontmatter content-collection sidecar (MDX_CONTENT_COLLECTIONS_SPEC §1.3, a
   // third independently-failing step). On by default; opt out with --no-mdx-metadata.
-  // Only emitted when at least one tracked `.mdx` has non-empty frontmatter; the
+  // Only emitted when at least one tracked `.mdx` or `.md` has non-empty frontmatter; the
   // runtime falls back to the live scan when it is absent.
   mdxMetadata?: boolean;
   // Lockset embedding (PRETRANSPILED_ARTIFACTS_SPEC §7 step 2). On by default;
@@ -175,7 +175,7 @@ export interface CacheZipResult {
   // optional, parentheses are literal: "<n> files[ + <v> library variant(s)[
   // (<s> variant skip(s))]][ (<k> skipped)], <bytes>" or "omitted (--no-artifacts)".
   artifactsSummary: string;
-  // Human-readable MDX-metadata outcome: "<n> entries", "no MDX frontmatter", or
+  // Human-readable MDX-metadata outcome: "<n> entries", "no frontmatter", or
   // "omitted (--no-mdx-metadata)".
   mdxMetadataSummary: string;
   // Human-readable lockset outcome for the summary line: "<n> packages" or
@@ -814,7 +814,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
   // 2b) Frontmatter content-collection sidecar (MDX_CONTENT_COLLECTIONS_SPEC §1.3) —
   //     on by default, opt out with --no-mdx-metadata. Independently failing: a bad
   //     frontmatter file is omitted-with-warning inside emitMdxMetadata, and the
-  //     runtime falls back to the live MDX scan when the sidecar is absent.
+  //     runtime falls back to the live scan when the sidecar is absent.
   let mdxMetadataSummary = 'omitted (--no-mdx-metadata)';
   let mdxEmission: MdxMetadataEmission | undefined;
   if (opts.mdxMetadata !== false) {
@@ -822,7 +822,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     const skip = mdxEmission.skipped.length ? ` (${mdxEmission.skipped.length} skipped)` : '';
     mdxMetadataSummary = mdxEmission.count
       ? `${mdxEmission.count} entries${skip}`
-      : `no MDX frontmatter${skip}`;
+      : `no frontmatter${skip}`;
   }
 
   // 2c) Prune the bundled packages to what the app reaches (`src/prunePackages.ts`). After
@@ -863,7 +863,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
       for (const [path, content] of selfHost.zipFiles) stage(path, content);
     }
     // The frontmatter sidecar — only when it carries at least one entry (a repo with
-    // no MDX frontmatter ships no sidecar; the runtime live-scans, finding nothing).
+    // no frontmatter ships no sidecar; the runtime live-scans, finding nothing).
     if (mdxEmission && mdxEmission.count > 0) {
       stage(MDX_METADATA_SIDECAR_PATH, JSON.stringify(mdxEmission.sidecar, null, 2));
     }

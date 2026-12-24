@@ -38,6 +38,7 @@ import {
   TRANSPILER_VERSION,
 } from '@immediately-run/transpiler';
 
+import { isFrontmatterSource } from './frontmatterSource.js';
 import type { ManifestEntry } from './manifest.js';
 
 const TRANSPILER_PKG = '@immediately-run/transpiler';
@@ -344,15 +345,14 @@ export interface MdxMetadataEmission {
 
 /**
  * The frontmatter content-collection sidecar (MDX_CONTENT_COLLECTIONS_SPEC §1.3):
- * a blob-SHA-keyed map from every tracked `.mdx` under the app root to its parsed
+ * a blob-SHA-keyed map from every tracked `.mdx` and `.md` under the app root to its parsed
  * frontmatter, so a clean cached boot can seed the metadata store from JSON instead
  * of a recursive directory walk + per-file read across the COW port.
  *
- * `.mdx`-ONLY and byte-identical to the live scan by construction:
- *  - The runtime metadata store is `.mdx`-only — `Bundler.preloadMDXMetadata` globs
- *    `/**\/*.mdx` and `extractMetadata` guards `path.endsWith('.mdx')` — so an app-root
- *    `.md` (which is MDX-transpilable, hence has a `/transpiled` artifact) still carries
- *    NO frontmatter metadata. Emitting `.md` here would break the §2 cache==live set.
+ * Byte-identical to the live scan by construction:
+ *  - The same set of files: `isFrontmatterSource` is the sandbox's rule (R3-1368). A cached
+ *    page is pre-transpiled, so reading it never re-parses its frontmatter: a page this
+ *    leaves out has no metadata for the whole session (R3-1386).
  *  - Uses the SAME `parseFrontmatter` the runtime's `extractMetadata` uses.
  *  - Replicates the empty-frontmatter DROP (`extractMetadata` stores nothing when the
  *    parsed frontmatter has zero keys): no entry for absent/empty (`---\n---`) frontmatter.
@@ -368,9 +368,7 @@ export const emitMdxMetadata = (repo: string, entries: ManifestEntry[]): MdxMeta
     if (entry.type !== 'blob') continue;
     const rel = entry.path;
     if (isExcluded(rel)) continue;
-    // Case-sensitive `.mdx`, matching the runtime scan (NOT `isTransformable`'s
-    // case-insensitive `.mdx?` — that governs transpile coverage, not the store).
-    if (!rel.endsWith('.mdx')) continue;
+    if (!isFrontmatterSource(rel)) continue;
 
     const code = readBlob(repo, entry.sha);
     let frontmatter: Record<string, unknown>;
