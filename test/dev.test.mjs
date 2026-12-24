@@ -13,7 +13,6 @@ import http from 'node:http';
 import {
   startDevServer,
   runUntilShutdown,
-  listWorkingTreeFiles,
   resolveSafe,
   isAllowedHost,
   admittedOrigins,
@@ -36,6 +35,7 @@ import {
   resolveDevLlmConfig,
   runDev,
 } from '../dist/commands/dev.js';
+import { createTreeFilter } from '../dist/treeFilter.js';
 import { stripRemoteCredentials } from '../dist/git.js';
 
 const CLI_ENTRY = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
@@ -723,13 +723,13 @@ test('unit: resolveSafe jails paths to the root', () => {
   assert.throws(() => resolveSafe('/a/b', '/../escape'), /escapes|EACCES/);
 });
 
-test('unit: listWorkingTreeFiles on a non-git directory skips node_modules', () => {
+test('unit: the tree filter on a non-git directory skips node_modules', () => {
   const plain = mkdtempSync(join(tmpdir(), 'ir-dev-plain-'));
   try {
     writeFileSync(join(plain, 'index.js'), 'x');
     mkdirSync(join(plain, 'node_modules'));
     writeFileSync(join(plain, 'node_modules', 'dep.js'), 'y');
-    const files = listWorkingTreeFiles(plain).map((f) => f.path);
+    const files = createTreeFilter(plain).list(100).map((f) => f.path);
     assert.deepEqual(files, ['/index.js']);
   } finally {
     rmSync(plain, { recursive: true, force: true });

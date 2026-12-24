@@ -15,6 +15,7 @@ import { openInBrowser } from '../openInBrowser.js';
 import { basename, resolve } from 'node:path';
 
 import { startDevServer, runUntilShutdown, DEFAULT_ORIGIN, type DevServerOptions } from '../devServer.js';
+import { ignoredRootProblem } from '../treeFilter.js';
 import type { LlmUpstream } from '../llmProxy.js';
 import { flagValue, type ParsedArgs } from '../args.js';
 import { resolveTailscaleCert, tailscaleSelf } from '../tailscale.js';
@@ -305,6 +306,8 @@ export const runDev = async (args: ParsedArgs): Promise<number> => {
   if (!existsSync(root) || !statSync(root).isDirectory()) {
     throw new Error(`${root} is not a directory`);
   }
+  const ignoredRoot = ignoredRootProblem(root);
+  if (ignoredRoot !== null) throw new Error(ignoredRoot);
 
   const portFlag = flagValue(args.flags, 'port');
   const port = portFlag === undefined ? DEFAULT_PORT : Number(portFlag);
