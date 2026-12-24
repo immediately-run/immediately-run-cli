@@ -141,33 +141,39 @@ test('emits .mdx (and .md) artifacts as MDX — react-refresh-instrumented, deps
   }
 });
 
-test('emitMdxMetadata — .mdx-only, /app-space-ready keys, empty-frontmatter dropped (G-MDX-3)', () => {
+test('emitMdxMetadata — .mdx and .md rows, /app-space-ready keys, empty-frontmatter dropped (G-MDX-3, R3-1386)', () => {
+  const README_MD = '---\ntitle: Readme\n---\n\n# hi\n';
   const root = makeRepo({
     'content/post.mdx': POST_MDX,
     'content/empty.mdx': '---\n---\n\n# no frontmatter\n', // 0 keys → dropped
     'content/none.mdx': '# plain, no fence\n', // no frontmatter → dropped
-    // App-root `.md` is MDX-transpilable (gets an artifact) but the metadata store
-    // is `.mdx`-only, so it must NOT appear in the sidecar (keeps §2 cache==live).
-    'README.md': '---\ntitle: Readme\n---\n\n# hi\n',
+    // The live scan indexes plain `.md` beside `.mdx` (sandbox R3-1368), so the sidecar
+    // does too (§2 cache==live), under the same rules.
+    'README.md': README_MD,
+    'content/none.md': '# plain markdown, no fence\n', // no frontmatter → dropped
+    'content/UPPER.MD': '---\ntitle: upper\n---\n', // the store's match is case-sensitive
     'node_modules/pkg/doc.mdx': '---\ntitle: dep\n---\n', // excluded
+    'node_modules/pkg/readme.md': '---\ntitle: dep\n---\n', // excluded
   });
   try {
     const entries = treeEntries(root);
     const { sidecar, count } = emitMdxMetadata(root, entries);
 
     assert.equal(sidecar.schemaVersion, 1);
-    // Only the one .mdx with non-empty frontmatter; keys are repo-relative with a
+    // Only the pages with non-empty frontmatter; keys are repo-relative with a
     // leading slash (the index.json / manifest key space).
-    assert.deepEqual(Object.keys(sidecar.files), ['/content/post.mdx']);
-    assert.equal(count, 1);
+    assert.deepEqual(Object.keys(sidecar.files).sort(), ['/README.md', '/content/post.mdx']);
+    assert.equal(count, 2);
 
-    const e = sidecar.files['/content/post.mdx'];
-    // srcSha == git blob sha, exactly like the artifact index.
-    const blobSha = entries.find((x) => x.path === 'content/post.mdx').sha;
-    assert.equal(e.srcSha, blobSha);
-    // frontmatter is byte-identical to the shared parser (cache==live by construction).
-    assert.deepEqual(e.frontmatter, parseFrontmatter(POST_MDX).data);
-    assert.deepEqual(e.frontmatter, { title: 'Hello', tags: ['a', 'b'] });
+    for (const [path, source] of [['content/post.mdx', POST_MDX], ['README.md', README_MD]]) {
+      const e = sidecar.files[`/${path}`];
+      // srcSha == git blob sha, exactly like the artifact index.
+      assert.equal(e.srcSha, entries.find((x) => x.path === path).sha);
+      // frontmatter is byte-identical to the shared parser (cache==live by construction).
+      assert.deepEqual(e.frontmatter, parseFrontmatter(source).data);
+    }
+    assert.deepEqual(sidecar.files['/content/post.mdx'].frontmatter, { title: 'Hello', tags: ['a', 'b'] });
+    assert.deepEqual(sidecar.files['/README.md'].frontmatter, { title: 'Readme' });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -229,6 +235,43 @@ test('emitMdxMetadata — grove hero.mdx: unquoted (33391ef) omitted with the YA
   }
 });
 
+// A page from the real producer: an Open Knowledge Format bundle keeps its pages as plain
+// `.md` with nested YAML frontmatter (fixtures/okf-ga4).
+test('emitMdxMetadata — an Open Knowledge Format .md page gets its whole frontmatter (R3-1386)', () => {
+  const page = readFileSync(new URL('./fixtures/okf-ga4/events_.md', import.meta.url), 'utf8');
+  const root = makeRepo({ 'ga4/tables/events_.md': page });
+  try {
+    const { sidecar, skipped } = emitMdxMetadata(root, treeEntries(root));
+    assert.deepEqual(skipped, []);
+    const { frontmatter } = sidecar.files['/ga4/tables/events_.md'];
+    assert.deepEqual(frontmatter, parseFrontmatter(page).data);
+    assert.equal(frontmatter.type, 'BigQuery Table');
+    assert.deepEqual(frontmatter.generated, {
+      by: 'reference_agent/gemini-3.5-flash',
+      at: '2026-07-10T21:15:20+00:00',
+    });
+    assert.equal(frontmatter.sources.length, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('emitMdxMetadata — a .md page whose frontmatter does not parse is omitted with a warning (R3-1386)', () => {
+  const root = makeRepo({ 'bad.md': '---\n- a\n- b\n---\nbody\n', 'good.md': '---\ntitle: Good\n---\n' });
+  const warnings = [];
+  const warn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    const { sidecar, skipped } = emitMdxMetadata(root, treeEntries(root));
+    assert.deepEqual(Object.keys(sidecar.files), ['/good.md']);
+    assert.deepEqual(skipped.map((s) => s.path), ['bad.md']);
+    assert.ok(warnings.some((w) => w.includes('bad.md')));
+  } finally {
+    console.warn = warn;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // Review 1-A-0 — the canon also rejects a block that IS valid YAML but not a map. Under
 // 0.9.1 a list block with a `<More />` excerpt gave an `{ excerpt }`-only entry; under
 // 0.10.0 it is omitted with a warning, as the sandbox's live scan now drops it too.
@@ -267,7 +310,7 @@ test('cache-zip embeds mdx-metadata.json; --no-mdx-metadata omits it; no-frontma
     rmSync(withRoot, { recursive: true, force: true });
   }
 
-  // A repo with no MDX frontmatter ships no sidecar (runtime live-scans, finds nothing).
+  // A repo with no frontmatter ships no sidecar (runtime live-scans, finds nothing).
   const bareRoot = makeRepo({ 'src/App.tsx': APP_TSX, 'package.json': '{"name":"x"}\n' });
   try {
     const bareZip = join(bareRoot, 'bare.zip');
@@ -378,6 +421,7 @@ test('emitMdxMetadata output is accepted by the shared validator, entry for entr
   const root = makeRepo({
     'content/post.mdx': POST_MDX,
     'content/other.mdx': '---\ntitle: Other\ntags:\n  - a\n  - b\n---\n\n# other\n',
+    'content/page.md': '---\ntitle: Page\nmeta:\n  by: x\n---\n\n# page\n',
   });
   try {
     const entries = treeEntries(root);
@@ -388,7 +432,7 @@ test('emitMdxMetadata output is accepted by the shared validator, entry for entr
     const verdict = validateMdxMetadataSidecar(JSON.parse(JSON.stringify(sidecar)));
     assert.equal(verdict.ok, true);
     assert.deepEqual(verdict.rejected, []);
-    assert.deepEqual(Object.keys(verdict.sidecar.files).sort(), ['/content/other.mdx', '/content/post.mdx']);
+    assert.deepEqual(Object.keys(verdict.sidecar.files).sort(), ['/content/other.mdx', '/content/page.md', '/content/post.mdx']);
 
     // …and the two confinement properties the sandbox checks ON TOP of the schema,
     // which the writer is the only side able to get right: every key names a manifest
