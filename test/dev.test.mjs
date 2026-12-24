@@ -395,23 +395,6 @@ test('unit: buildRegionDeepLink with an empty preview path → host default land
   );
 });
 
-test('unit: buildDeepLink carries a real https tailnet endpoint under --bind tailscale (§9.1)', () => {
-  const url = buildDeepLink(
-    'https://immediately.run',
-    'proj-abcd1234',
-    'proj',
-    'https://mac.tailxyz.ts.net:7700',
-    'tok',
-  );
-  assert.equal(
-    url,
-    'https://immediately.run/edit/local/proj-abcd1234/proj/live' +
-      '#ir-endpoint=https%3A%2F%2Fmac.tailxyz.ts.net%3A7700&ir-token=tok',
-  );
-});
-
-// --- LD2-1: path-hash cowName disambiguator (the §6.2 exit criterion) ---
-
 test('LD2-1: two same-named checkouts get distinct overlay identities; same path is stable', () => {
   // Two checkouts that share the basename `my-app` at DIFFERENT paths.
   const a = mkdtempSync(join(tmpdir(), 'ir-cow-a-'));
@@ -925,7 +908,13 @@ test('§9.1: a tailnet-bound server serves HTTPS and pins the MagicDNS Host', as
       origin: ORIGIN,
       token: TOKEN,
       port: 0,
-      bind: { host: HOST, address: '127.0.0.1', cert, key },
+      bind: {
+        host: HOST,
+        address: '127.0.0.1',
+        cert,
+        key,
+        pairing: { dir, namespace: 'x-00000000', peerGate: {} },
+      },
     });
     try {
       const req = (headers) =>

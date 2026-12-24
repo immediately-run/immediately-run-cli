@@ -11,34 +11,20 @@
  * and with it a new namespace, new grants and a fresh overlay.
  */
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+
+import { FILE_MODE, ensurePrivateDir } from '../privateDir.js';
 
 export const STATE_DIR_NAME = '.git-serve';
 export const INSTANCE_ID_FILE = 'instanceId';
 export const INSTANCE_ID_RE = /^[0-9a-f]{32}$/;
 
-const DIR_MODE = 0o700;
-const FILE_MODE = 0o600;
-
 export const stateDirOf = (root: string): string => join(root, STATE_DIR_NAME);
 
-/** Creates the state directory if absent and returns its path. Modes are re-asserted
- *  on every start, so a directory created by hand with a wider mode is narrowed. */
-export const ensureStateDir = (root: string): string => {
-  const dir = stateDirOf(root);
-  if (existsSync(dir)) {
-    const st = lstatSync(dir);
-    if (!st.isDirectory()) {
-      throw new Error(`${dir} exists and is not a directory; git-serve keeps its state there.`);
-    }
-  } else {
-    mkdirSync(dir, { mode: DIR_MODE });
-  }
-  chmodSync(dir, DIR_MODE);
-  return dir;
-};
+/** Creates the state directory if absent and returns its path. */
+export const ensureStateDir = (root: string): string => ensurePrivateDir(stateDirOf(root));
 
 /** Reads the root's instance id, minting it on first use. */
 export const loadInstanceId = (root: string): string => {

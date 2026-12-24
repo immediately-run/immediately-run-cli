@@ -14,14 +14,10 @@ import { join, resolve } from 'node:path';
 import { flagValue, type ParsedArgs } from '../args.js';
 import { buildProviderDeepLink, buildProviderLink } from '../deepLink.js';
 import { DEFAULT_ORIGIN, runUntilShutdown } from '../devServer.js';
-import {
-  isScope,
-  readConnections,
-  revokeConnection,
-  type ConnectionScope,
-} from '../gitServe/connections.js';
+import { readConnections, revokeConnection } from '../gitServe/connections.js';
 import { parseAuthor, type CommitIdentity } from '../gitServe/commit.js';
-import { PAIRING_TTL_MS, createPairingCode } from '../gitServe/pairing.js';
+import { createPairingCode } from '../gitServe/pairing.js';
+import { PAIRING_TTL_MS, isScope, type ConnectionScope } from '../pairingCode.js';
 import { DEFAULT_GIT_SERVE_PORT, GIT_SERVE_PROTOCOL } from '../gitServe/protocol.js';
 import { objectFormat } from '../gitServe/readRoutes.js';
 import { headBranchOf, resolveRef } from '../gitServe/refs.js';
@@ -29,12 +25,8 @@ import { REPO_DIR_SUFFIX, isRepoName, listRepos } from '../gitServe/repoName.js'
 import { gitEnv, runGit } from '../gitServe/runGit.js';
 import { startGitServe, type TailnetBinding } from '../gitServe/server.js';
 import { ensureStateDir } from '../gitServe/state.js';
-import {
-  readTailnetIdentity,
-  resolveAllowLogins,
-  tailscaleWhois,
-} from '../gitServe/tailscaleWhois.js';
-import { resolveTailscaleBin, resolveTailscaleCert, tailscaleSelf } from '../tailscale.js';
+import { allowLoginFlags, joinTailnet } from '../tailnet.js';
+import { resolveTailscaleCert } from '../tailscale.js';
 import { isRecognizedOrigin } from './dev.js';
 
 export const GIT_SERVE_USAGE = `Usage: immediately.run git-serve <root> [options]
@@ -291,12 +283,7 @@ const serveTailnet = async (
   allowPush: boolean,
   commitOptions: { allowCommit?: boolean; identity?: CommitIdentity },
 ): Promise<number> => {
-  const bin = resolveTailscaleBin();
-  const identity = await readTailnetIdentity(bin);
-  // Resolved once, here: a login that names nobody stops the start.
-  const allowUserIds = resolveAllowLogins(identity, allowLogins);
-  const address = identity.self.addresses.find((ip) => ip.startsWith('100.')) ?? identity.self.addresses[0]!;
-  const host = flagValue(args.flags, 'host') ?? tailscaleSelf(bin).dnsName;
+  const { bin, host, address, peerGate } = await joinTailnet(flagValue(args.flags, 'host'), allowLogins);
   // The certificate is looked for in the state directory first, and minted
   // there when absent: it is 0700, and the private key should not sit in the
   // directory the repositories are in.
@@ -311,7 +298,7 @@ const serveTailnet = async (
     address,
     cert,
     key,
-    peerGate: { self: identity.self, allowUserIds, whois: tailscaleWhois(bin) },
+    peerGate,
   };
   const handle = await startGitServe({ root, origin, port, tailnet, allowPush, ...commitOptions });
   const repos = await describeRepos(handle.root);
@@ -338,7 +325,7 @@ const serveTailnet = async (
   } else {
     console.log(`Serving ${handle.root} (committed objects only) on ${handle.endpoint}`);
     console.log(`Bound to the tailnet interface ${address}. Only your own devices are served.`);
-    if (allowUserIds.size > 0) console.log(`Also served: devices of ${allowLogins.join(', ')}`);
+    if (allowLogins.length > 0) console.log(`Also served: devices of ${allowLogins.join(', ')}`);
     console.log(`Allowed origin: ${origin}`);
     console.log(`Namespace: ${handle.namespace}`);
     console.log(`To connect a browser: immediately.run git-serve pair ${root}`);
@@ -386,9 +373,7 @@ export const runGitServe = async (args: ParsedArgs): Promise<number> => {
   if (bindMode !== 'localhost' && bindMode !== 'tailscale') {
     throw new Error(`Invalid --bind: ${bindMode} (expected 'localhost' or 'tailscale')`);
   }
-  const allowLogins = args.repeated['allow-login'] ?? [flagValue(args.flags, 'allow-login')].filter(
-    (v): v is string => v !== undefined,
-  );
+  const allowLogins = allowLoginFlags(args);
   if (bindMode === 'localhost' && allowLogins.length > 0) {
     throw new Error('--allow-login applies to --bind tailscale only.');
   }

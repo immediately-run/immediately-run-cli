@@ -14,6 +14,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -27,6 +28,8 @@ export interface TailscaleSelf {
 export interface TailscaleCert {
   cert: Buffer;
   key: Buffer;
+  /** Where the private key was read from. */
+  keyPath: string;
 }
 
 // Resolve a working `tailscale` CLI: PATH first, then the common Homebrew paths
@@ -100,6 +103,16 @@ export interface ResolveCertOptions {
   provisionInto?: string;
 }
 
+/** A certificate that can be read and says it is over. Anything else is left for
+ *  the TLS server to judge. */
+const isExpired = (certPath: string): boolean => {
+  try {
+    return Date.parse(new X509Certificate(readFileSync(certPath)).validTo) <= Date.now();
+  } catch {
+    return false;
+  }
+};
+
 // Locate the `tailscale cert` output for `host` (`<host>.crt` + `<host>.key`).
 // The tutorial has the user run `tailscale cert <host>` (writes to cwd); we look
 // at an explicit override first, then each search dir, and finally mint one via
@@ -112,17 +125,17 @@ export const resolveTailscaleCert = (
 ): TailscaleCert => {
   if (opts.certPath) {
     const keyPath = opts.keyPath ?? opts.certPath.replace(/\.crt$/, '.key');
-    return { cert: readFileSync(opts.certPath), key: readFileSync(keyPath) };
+    return { cert: readFileSync(opts.certPath), key: readFileSync(keyPath), keyPath };
   }
   for (const dir of searchDirs) {
     const crt = join(dir, `${host}.crt`);
     const key = join(dir, `${host}.key`);
-    if (existsSync(crt) && existsSync(key)) {
-      return { cert: readFileSync(crt), key: readFileSync(key) };
+    if (existsSync(crt) && existsSync(key) && !isExpired(crt)) {
+      return { cert: readFileSync(crt), key: readFileSync(key), keyPath: key };
     }
   }
-  // Not found on disk — mint it. `tailscale cert` writes a real Let's Encrypt
-  // cert for the MagicDNS hostname; it auto-renews on the ~90-day cycle.
+  // None on disk, or it has expired: mint one. `tailscale cert` writes a real
+  // Let's Encrypt cert for the MagicDNS hostname, valid for about 90 days.
   const dir = opts.provisionInto ?? searchDirs[0] ?? process.cwd();
   const crt = join(dir, `${host}.crt`);
   const key = join(dir, `${host}.key`);
@@ -140,8 +153,8 @@ export const resolveTailscaleCert = (
     throw new Error(
       `No TLS certificate for ${host} (looked for ${host}.crt / ${host}.key in ` +
         `${searchDirs.join(', ')}) and \`tailscale cert ${host}\` failed: ${detail}. ` +
-        `Run \`tailscale cert ${host}\` once in this directory, then retry.`,
+        `Run \`tailscale cert --cert-file ${crt} --key-file ${key} ${host}\`, then retry.`,
     );
   }
-  return { cert: readFileSync(crt), key: readFileSync(key) };
+  return { cert: readFileSync(crt), key: readFileSync(key), keyPath: key };
 };

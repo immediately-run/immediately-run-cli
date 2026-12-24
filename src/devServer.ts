@@ -7,6 +7,7 @@
  *   GET  /blob?path=/x  → raw file bytes
  *   GET  /meta          → { gitRemote?, headSha?, defaultBranch? }  (best effort)
  *   GET  /watch         → SSE stream of { eventType, path }
+ *   POST /pair          → { server, protocol, namespace, token }  (tailnet only)
  *   OPTIONS *           → CORS + Private Network Access preflight
  *
  * With an {@link DevServerOptions.bridge} attached (R3-76 /
@@ -30,7 +31,9 @@
  * instead serves HTTPS on the tailnet interface IP (never `0.0.0.0`) using the
  * supplied `tailscale cert`, and the Host-header pin matches the MagicDNS
  * hostname instead of loopback. Every other §8 guard (token, Origin, path jail,
- * read-only) is unchanged — the tailnet only swaps the network boundary.
+ * read-only) is unchanged — the tailnet only swaps the network boundary. The
+ * token is then handed out by `POST /pair`, to the user's own devices, for a
+ * one-time code.
  *
  * The SSE watcher uses fs.watch(root, { recursive: true }) — native on macOS
  * and Windows; on Linux recursive watch requires Node >= 20.
@@ -49,6 +52,9 @@ import {
   stripRemoteCredentials,
 } from './git.js';
 import type { AgentBridge } from './bridge.js';
+import { checkPeer, type PeerGateConfig } from './gitServe/peerGate.js';
+import { spendPairingCodeLocked } from './pairingCode.js';
+import { withDirLockAsync } from './privateDir.js';
 import { createTreeFilter, isHiddenByName } from './treeFilter.js';
 import { isAllowedHost, LOOPBACK_HOSTS, listenTracked, readCappedBody } from './localServer.js';
 import {
@@ -97,7 +103,20 @@ export interface DevServerOptions {
     address: string; // tailnet interface IP to listen on (never 0.0.0.0)
     cert: string | Buffer;
     key: string | Buffer;
+    pairing: DevPairing;
   };
+}
+
+/** `POST /pair` (LOCAL_DEVELOPMENT_SPEC §9.1): how a browser on another device
+ *  gets the session token, which no link carries. */
+export interface DevPairing {
+  /** The private folder `dev pair` writes this project's code in. */
+  dir: string;
+  /** The namespace this session's link names: the host stores the connection by it. */
+  namespace: string;
+  peerGate: PeerGateConfig;
+  /** The clock the code's expiry is read against (tests). */
+  now?: () => number;
 }
 
 /** `/agent/result` + `/agent/catalog` body cap — bridge payloads are small JSON;
@@ -215,6 +234,37 @@ const sendJson = (
   res.end(JSON.stringify(body));
 };
 
+/** Who answers `/pair`: the host reads it before anything else in the answer. */
+export const DEV_SERVER = 'dev';
+
+/**
+ * Exchanges a pairing code for the session token. The peer gate runs first, so a
+ * device that is not the user's own learns nothing and spends no attempt: that is
+ * what makes a short code safe.
+ */
+const answerPair = async (
+  req: http.IncomingMessage,
+  token: string,
+  pairing: DevPairing,
+): Promise<{ status: number; body: Record<string, unknown> }> => {
+  const who = { server: DEV_SERVER, protocol: DEV_PROTOCOL_VERSION };
+  const refuse = (status: number, reason: string) => {
+    console.error(`Refused to pair ${req.socket.remoteAddress ?? 'an unknown address'} (${reason}).`);
+    return { status, body: { ...who, reason } };
+  };
+  const peer = await checkPeer(req.socket.remoteAddress, pairing.peerGate);
+  if (!peer.ok) return refuse(403, peer.reason);
+  const code = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
+  if (code === undefined) return refuse(401, 'code');
+  const now = (pairing.now ?? Date.now)();
+  const spent = await withDirLockAsync(pairing.dir, () =>
+    spendPairingCodeLocked(pairing.dir, code, now),
+  );
+  if (!spent.ok) return refuse(401, 'code');
+  console.error(`Paired a browser at ${req.socket.remoteAddress}.`);
+  return { status: 200, body: { ...who, namespace: pairing.namespace, token } };
+};
+
 // Read a capped JSON request body for the authenticated bridge POSTs; the
 // Host/Origin/token guard has already run.
 const readJsonBody = async (
@@ -304,7 +354,8 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
     // browser cross-origin POST is preflighted, so its OPTIONS must advertise
     // POST + Content-Type or the forwarder's fetch is blocked (found in live
     // testing — the Node-fetch unit test isn't preflighted, so it missed this).
-    const authedPost = !!opts.bridge || !!opts.llm || url.pathname === '/debug';
+    const pairing = url.pathname === '/pair' ? opts.bind?.pairing : undefined;
+    const authedPost = !!opts.bridge || !!opts.llm || url.pathname === '/debug' || !!pairing;
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         ...cors,
@@ -314,6 +365,20 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
         'Access-Control-Max-Age': CORS_MAX_AGE,
       });
       res.end();
+      return;
+    }
+
+    // `/pair` is the one route the token does not guard: it is where a browser
+    // gets it. It exists on a tailnet bind only.
+    if (pairing && req.method === 'POST') {
+      req.resume(); // the route reads no body
+      answerPair(req, opts.token, pairing).then(
+        ({ status, body }) => sendJson(res, status, body, cors),
+        (err: unknown) => {
+          console.error(`Pairing failed: ${err instanceof Error ? err.message : String(err)}`);
+          sendJson(res, 500, { error: 'pairing failed' }, cors);
+        },
+      );
       return;
     }
 

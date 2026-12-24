@@ -129,7 +129,8 @@ const walk = (root: string, dir: string, out: string[]): string[] => {
 const toRel = (realRoot: string, file: string): string =>
   path.relative(realRoot, file).split(path.sep).join('/');
 
-const isInside = (realRoot: string, file: string): boolean => {
+/** Whether `file` is `realRoot` or in it. Both are real paths. */
+export const isInside = (realRoot: string, file: string): boolean => {
   const rel = path.relative(realRoot, file);
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 };
