@@ -125,6 +125,41 @@ prints each `{capability, reason}` and **exits non-zero**, so a CI step fails on
 bad policy. Exit codes: `0` applied · `1` refused / mint failed · `2` usage/auth
 error · `3` rate-limited / server / network.
 
+## `dev`
+
+Serve a project's working tree to hosted immediately.run, uncommitted edits
+included, and print the link that opens it. Nothing is committed or pushed.
+`dev --help` lists every option.
+
+```sh
+npx @immediately-run/cli dev ./my-app
+```
+
+**What it serves.** The files git would show: anything git ignores is hidden, and
+so is anything named `.git` or `node_modules`. A link is followed, and served only
+when the file it leads to is in the project and visible itself. When git cannot say
+whether a file is ignored, the answer is an error (503), never the file. A folder
+without a git repository has no ignore rules, so everything else in it is served.
+
+**From another device.** `--bind tailscale` serves over HTTPS to your own devices
+on your tailnet. The link then carries no credential, so it is safe to send:
+
+```sh
+npx @immediately-run/cli dev ./my-app --bind tailscale
+# later, for one more browser:
+npx @immediately-run/cli dev pair ./my-app
+```
+
+Open the link on the other device and enter the printed endpoint and one-time
+pairing code. A code works once, for ten minutes, and dies after five wrong guesses.
+Only devices signed in to the tailnet as you can pair, and those of a user named with
+`--allow-login`. A browser on the serving machine cannot: use `dev` without `--bind`
+there. Each start of `dev` makes a new session, so pair again after a restart.
+
+The code's record and the TLS certificate are kept in `~/.immediately-run/dev/`,
+never in the project. Earlier versions wrote the certificate and its key into the
+project folder; `dev` names such a key when it finds one, so you can delete it.
+
 ## `git-serve`
 
 Serve a directory of **bare git repositories** on this machine to hosted

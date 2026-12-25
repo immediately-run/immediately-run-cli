@@ -20,8 +20,8 @@ import { startGitServe } from '../dist/gitServe/server.js';
 import {
   createPairingCode,
   exchangePairingCode,
-  normalizeCode,
 } from '../dist/gitServe/pairing.js';
+import { normalizeCode } from '../dist/pairingCode.js';
 import {
   withStateLock,
   withStateLockAsync,

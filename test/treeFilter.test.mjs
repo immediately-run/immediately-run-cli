@@ -1,0 +1,526 @@
+// What `dev` hides (LOCAL_DEVELOPMENT_SPEC §6.3, D-LD-3, D-LD-5; IR-143 step 1),
+// asked through the real server: `/tree` and `/blob` must agree.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs, {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { startDevServer } from '../dist/devServer.js';
+import { leftoverTlsKeys } from '../dist/devState.js';
+import { createTreeFilter, ignoredRootProblem, isHiddenByName } from '../dist/treeFilter.js';
+
+const CLI_ENTRY = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+const TOKEN = 'tree-filter-token';
+const SECRET = 'SECRET=hunter2';
+
+const tempDir = (t, name) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), `ir-${name}-`)));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+const put = (root, files) => {
+  for (const [rel, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    writeFileSync(join(root, rel), content);
+  }
+};
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' });
+const repo = (dir) => git(dir, 'init', '-q');
+/** Sets environment variables for one test. */
+const setEnv = (t, values) => {
+  for (const [name, value] of Object.entries(values)) {
+    const before = process.env[name];
+    t.after(() => {
+      if (before === undefined) delete process.env[name];
+      else process.env[name] = before;
+    });
+    process.env[name] = value;
+  }
+};
+
+/** A project with every kind of hidden file and a link to each. */
+const linkedProject = (t, { withGit = true } = {}) => {
+  const outside = tempDir(t, 'outside');
+  put(outside, { 'secret.txt': SECRET });
+  const root = tempDir(t, 'project');
+  if (withGit) repo(root);
+  else put(root, { '.git-less': '' });
+  put(root, {
+    '.gitignore': '.env\nprivate/\n',
+    '.env': SECRET,
+    'private/.env': SECRET,
+    'src/App.tsx': 'app',
+    'nested/.git/config': SECRET,
+    'node_modules/dep/index.js': SECRET,
+  });
+  symlinkSync(join(outside, 'secret.txt'), join(root, 'to-outside'));
+  symlinkSync('../../../../../../../../../etc/hostname', join(root, 'to-etc'));
+  symlinkSync('nested/.git/config', join(root, 'to-nested-git'));
+  symlinkSync('node_modules/dep/index.js', join(root, 'to-dep'));
+  symlinkSync('src/App.tsx', join(root, 'to-app'));
+  symlinkSync('to-app', join(root, 'to-to-app'));
+  symlinkSync('gone', join(root, 'to-gone'));
+  symlinkSync('loop', join(root, 'loop'));
+  if (withGit) {
+    symlinkSync('.env', join(root, 'to-env'));
+    symlinkSync('to-env', join(root, 'to-to-env'));
+    symlinkSync('.git/config', join(root, 'to-git'));
+  }
+  return root;
+};
+
+const serve = async (t, root, logs = []) => {
+  const original = console.error;
+  console.error = (line) => logs.push(String(line));
+  t.after(() => (console.error = original));
+  const handle = await startDevServer({
+    root,
+    origin: 'https://immediately.run',
+    token: TOKEN,
+    port: 0,
+  });
+  t.after(() => handle.close());
+  const get = (path) =>
+    fetch(`http://127.0.0.1:${handle.port}${path}`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+  return {
+    logs,
+    blob: async (path) => {
+      const res = await get(`/blob?path=${encodeURIComponent(path)}`);
+      return { status: res.status, body: await res.text() };
+    },
+    tree: async () => {
+      const res = await get('/tree');
+      return { status: res.status, paths: ((await res.json()).files ?? []).map((f) => f.path) };
+    },
+    meta: async () => (await get('/meta')).json(),
+  };
+};
+
+test('isHiddenByName hides .git and node_modules at any depth and in any case', () => {
+  for (const rel of ['.git', '.git/config', 'a/.git/config', '.GIT/config', 'a/Node_Modules/x', 'a/.git']) {
+    assert.equal(isHiddenByName(rel), true, rel);
+  }
+  for (const rel of ['.gitignore', '.github/ci.yml', 'src/git/x.ts', 'my.git/x', 'node_modules2/x']) {
+    assert.equal(isHiddenByName(rel), false, rel);
+  }
+});
+
+const HIDDEN_LINKS = ['/to-outside', '/to-etc', '/to-nested-git', '/to-dep', '/to-gone', '/loop'];
+const GIT_LINKS = ['/to-env', '/to-to-env', '/to-git'];
+
+for (const through of ['its own path', 'a link to the checkout']) {
+  test(`a link to a hidden or outside file is 404 and unlisted; served through ${through}`, async (t) => {
+    const project = linkedProject(t);
+    let root = project;
+    if (through !== 'its own path') {
+      root = join(tempDir(t, 'link'), 'checkout');
+      symlinkSync(project, root);
+    }
+    const dev = await serve(t, root);
+    const { paths } = await dev.tree();
+    for (const path of [...HIDDEN_LINKS, ...GIT_LINKS]) {
+      const { status, body } = await dev.blob(path);
+      assert.equal(status, 404, path);
+      assert.deepEqual(JSON.parse(body), { error: 'not found' }, 'the same answer as a missing file');
+      assert.ok(!paths.includes(path), `${path} is not listed`);
+    }
+    for (const path of ['/src/App.tsx', '/to-app', '/to-to-app']) {
+      assert.deepEqual(await dev.blob(path), { status: 200, body: 'app' }, path);
+      assert.ok(paths.includes(path), `${path} is listed`);
+    }
+  });
+}
+
+test('without git, links are still judged by where they lead', async (t) => {
+  const dev = await serve(t, linkedProject(t, { withGit: false }));
+  const { paths } = await dev.tree();
+  for (const path of HIDDEN_LINKS) {
+    assert.equal((await dev.blob(path)).status, 404, path);
+    assert.ok(!paths.includes(path), `${path} is not listed`);
+  }
+  assert.equal((await dev.blob('/to-app')).status, 200);
+  assert.ok(paths.includes('/to-app'));
+});
+
+test('a .git inside the project is hidden, in any letter case', async (t) => {
+  const root = tempDir(t, 'case');
+  repo(root);
+  put(root, { 'nested/.git/config': SECRET, 'a.ts': 'a' });
+  // On a disk that keeps letter case this is a second folder; elsewhere it is `.git`.
+  put(root, { '.GIT/config': SECRET });
+  symlinkSync('.GIT/config', join(root, 'to-upper'));
+  const dev = await serve(t, root);
+  for (const path of ['/nested/.git/config', '/.GIT/config', '/.git/config', '/to-upper']) {
+    assert.equal((await dev.blob(path)).status, 404, path);
+  }
+  assert.deepEqual((await dev.tree()).paths, ['/a.ts']);
+});
+
+test('on a disk that ignores letter case, the stored name decides', async (t) => {
+  const root = tempDir(t, 'nocase');
+  put(root, { probe: '' });
+  if (!existsSync(join(root, 'PROBE'))) {
+    t.skip('this disk keeps letter case');
+    return;
+  }
+  repo(root);
+  put(root, { '.gitignore': '.env\n', '.env': SECRET });
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/.ENV')).status, 404);
+});
+
+test('a path git cannot judge is 503, and each distinct error is logged once', async (t) => {
+  const root = linkedProject(t);
+  symlinkSync('private', join(root, 'linkdir'));
+  const sub = tempDir(t, 'sub');
+  repo(sub);
+  put(sub, { 'a.ts': 'a' });
+  git(sub, 'add', '.');
+  git(sub, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x');
+  git(root, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', sub, 'module');
+  put(root, { 'module/.env': SECRET });
+
+  const dev = await serve(t, root);
+  for (const path of ['/linkdir/.env', '/linkdir/.env', '/linkdir/no-such-file', '/module/.env', '/']) {
+    const { status, body } = await dev.blob(path);
+    assert.equal(status, 503, path);
+    assert.ok(!body.includes('hunter2'));
+  }
+  const about = (needle) => dev.logs.filter((line) => line.includes(needle)).length;
+  assert.equal(about('linkdir/.env'), 1, 'the repeated error is logged once');
+  assert.equal(about('module'), 1, 'a later, different error is still logged');
+  const { paths } = await dev.tree();
+  assert.ok(!paths.some((p) => p.startsWith('/linkdir') || p.startsWith('/module')));
+});
+
+test('a git that fails means 503 for every file, never 200', async (t) => {
+  const root = linkedProject(t);
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/src/App.tsx')).status, 200);
+  writeFileSync(join(root, '.git', 'config'), 'not a config [');
+  for (const path of ['/.env', '/src/App.tsx', '/no-such-file']) {
+    assert.equal((await dev.blob(path)).status, 503, path);
+  }
+  assert.equal((await dev.tree()).status, 503);
+});
+
+test('a missing git binary means 503, not an unfiltered tree', async (t) => {
+  const root = linkedProject(t);
+  const path = process.env.PATH;
+  t.after(() => (process.env.PATH = path));
+  const dev = await serve(t, root);
+  process.env.PATH = tempDir(t, 'nopath');
+  assert.equal((await dev.blob('/.env')).status, 503);
+  assert.equal((await dev.tree()).status, 503);
+});
+
+test('a git that cannot start is 503 too, though it exits with 1', async (t) => {
+  const root = linkedProject(t);
+  const logs = [];
+  const dev = await serve(t, root, logs);
+  const bin = tempDir(t, 'xcrun');
+  // What /usr/bin/git does on a Mac without its developer tools.
+  put(bin, { git: '#!/bin/sh\necho "xcrun: error: invalid active developer path" >&2\nexit 1\n' });
+  chmodSync(join(bin, 'git'), 0o755);
+  setEnv(t, { PATH: `${bin}:${process.env.PATH}` });
+  for (const path of ['/.env', '/to-env', '/src/App.tsx']) {
+    const { status, body } = await dev.blob(path);
+    assert.equal(status, 503, path);
+    assert.ok(!body.includes('hunter2'));
+  }
+  assert.equal((await dev.tree()).status, 503);
+  assert.equal(logs.filter((line) => line.includes('invalid active developer path')).length, 1);
+});
+
+test('a .gitignore git does not read is 503, not an unfiltered file', async (t) => {
+  const root = tempDir(t, 'linked-ignore');
+  repo(root);
+  put(root, { 'shared/ignore': '.env\n', '.env': SECRET });
+  symlinkSync('shared/ignore', join(root, '.gitignore')); // git refuses to follow it, and says so
+  assert.equal((await (await serve(t, root)).blob('/.env')).status, 503);
+});
+
+test('no inherited variable changes what git answers', async (t) => {
+  const root = tempDir(t, 'env-all');
+  repo(root);
+  put(root, { '.gitignore': '.env\n', '.env': SECRET, 'a.ts': 'a' });
+  const elsewhere = tempDir(t, 'env-elsewhere');
+  const dev = await serve(t, root);
+  const values = {
+    GIT_DIR: elsewhere,
+    GIT_WORK_TREE: elsewhere,
+    GIT_COMMON_DIR: elsewhere,
+    GIT_LITERAL_PATHSPECS: '1',
+    GIT_GLOB_PATHSPECS: '1',
+    GIT_NOGLOB_PATHSPECS: '1',
+    GIT_ICASE_PATHSPECS: '1',
+    GIT_TRACE: '1',
+    GIT_TRACE_SETUP: '1',
+  };
+  for (const [name, value] of Object.entries(values)) {
+    await t.test(name, async (t) => {
+      setEnv(t, { [name]: value });
+      assert.equal((await dev.blob('/.env')).status, 404);
+      assert.equal((await dev.blob('/a.ts')).status, 200);
+      assert.deepEqual((await dev.tree()).paths, ['/.gitignore', '/a.ts']);
+    });
+  }
+});
+
+test('a git init during the session counts, and a .git that goes away does not', async (t) => {
+  const root = tempDir(t, 'late-init');
+  put(root, { '.gitignore': '.env\n', '.env': SECRET, 'a.ts': 'a' });
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/.env')).status, 200, 'without git nothing is ignored');
+  repo(root);
+  assert.equal((await dev.blob('/.env')).status, 404);
+  assert.deepEqual((await dev.tree()).paths, ['/.gitignore', '/a.ts']);
+  renameSync(join(root, '.git'), join(tempDir(t, 'moved'), 'git'));
+  assert.equal((await dev.blob('/.env')).status, 503);
+  assert.equal((await dev.tree()).status, 503);
+});
+
+/** Runs `body` while the given `node:fs` functions are replaced, in the CLI too. */
+const withFs = async (replaced, body) => {
+  const before = Object.fromEntries(Object.keys(replaced).map((name) => [name, fs[name]]));
+  Object.assign(fs, replaced);
+  syncBuiltinESMExports();
+  try {
+    return await body();
+  } finally {
+    Object.assign(fs, before);
+    syncBuiltinESMExports();
+  }
+};
+
+test('without git, a folder that cannot be read is left out, and dev starts', async (t) => {
+  const root = tempDir(t, 'unreadable');
+  put(root, { 'a.ts': 'a', 'data/db': 'x', 'mac.ts.net.key': SECRET });
+  const dev = await serve(t, root);
+  const { readdirSync } = fs;
+  // Not `chmod`: root, which some containers run as, reads the folder all the same.
+  const deny = (dir, ...rest) => {
+    if (dir === join(root, 'data')) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return readdirSync(dir, ...rest);
+  };
+  await withFs({ readdirSync: deny }, async () => {
+    assert.deepEqual(leftoverTlsKeys(root), ['mac.ts.net.key']);
+    assert.deepEqual((await dev.tree()).paths, ['/a.ts', '/mac.ts.net.key']);
+  });
+});
+
+test('a search for keys that fails does not stop dev', async (t) => {
+  const root = tempDir(t, 'no-search');
+  const fail = () => {
+    throw new Error('EIO');
+  };
+  assert.deepEqual(await withFs({ readdirSync: fail }, () => leftoverTlsKeys(root)), []);
+});
+
+/** A disk under `root` that takes two spellings of a name for one file, as a Mac's does.
+ *  Only what the filter asks of it is played. */
+const ignoringLetterCase = (root) => {
+  const { lstatSync, statSync, realpathSync } = fs;
+  const { native } = realpathSync;
+  const spelled = (file) => {
+    if (!String(file).startsWith(`${root}/`)) return file;
+    let dir = root;
+    for (const part of file.slice(root.length + 1).split('/')) {
+      const names = existsSync(dir) ? readdirSync(dir) : [];
+      dir = join(dir, names.find((name) => name.toLowerCase() === part.toLowerCase()) ?? part);
+    }
+    return dir;
+  };
+  return {
+    lstatSync: (file) => lstatSync(spelled(file)),
+    statSync: (file) => statSync(spelled(file)),
+    realpathSync: Object.assign((file) => realpathSync(file), { native: (file) => native(spelled(file)) }),
+  };
+};
+
+test('a folder renamed only in its letter case stays listed, with the links to it', async (t) => {
+  const root = tempDir(t, 'recase');
+  repo(root);
+  put(root, { 'Src/deep/a.ts': 'a', '.gitignore': 'b.ts\n' });
+  git(root, 'config', 'core.ignorecase', 'true');
+  git(root, 'add', '.');
+  renameSync(join(root, 'Src'), join(root, 'src'));
+  put(root, { 'src/deep/b.ts': SECRET });
+  symlinkSync('src/deep/a.ts', join(root, 'to-a'));
+  symlinkSync('src/deep/b.ts', join(root, 'to-b'));
+  const paths = await withFs(ignoringLetterCase(root), () =>
+    createTreeFilter(root).list(100).map((f) => f.path),
+  );
+  assert.deepEqual(paths, ['/.gitignore', '/Src/deep/a.ts', '/to-a']);
+});
+
+test('a link that differs from a hidden file only in letter case is not listed', async (t) => {
+  const root = tempDir(t, 'case-link');
+  repo(root);
+  put(root, { '.gitignore': '.env\n', '.env': SECRET });
+  if (existsSync(join(root, '.ENV'))) return t.skip('this disk ignores letter case');
+  symlinkSync('.env', join(root, '.ENV'));
+  const dev = await serve(t, root);
+  assert.deepEqual((await dev.tree()).paths, ['/.gitignore']);
+  assert.equal((await dev.blob('/.ENV')).status, 404);
+});
+
+test('the filter does not follow an inherited GIT_DIR, and keeps a global excludes file', async (t) => {
+  const root = tempDir(t, 'env');
+  repo(root);
+  put(root, { '.gitignore': '.env\n', '.env': SECRET, 'mine.local': SECRET, 'a.ts': 'a' });
+  const other = tempDir(t, 'other');
+  repo(other);
+  const home = tempDir(t, 'globals');
+  put(home, { config: `[core]\n\texcludesFile = ${join(home, 'ignore')}\n`, ignore: '*.local\n' });
+  const before = { dir: process.env.GIT_DIR, global: process.env.GIT_CONFIG_GLOBAL };
+  t.after(() => {
+    for (const [name, value] of [['GIT_DIR', before.dir], ['GIT_CONFIG_GLOBAL', before.global]]) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.GIT_DIR = join(other, '.git');
+  process.env.GIT_CONFIG_GLOBAL = join(home, 'config');
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/.env')).status, 404);
+  assert.equal((await dev.blob('/mine.local')).status, 404);
+  assert.deepEqual((await dev.tree()).paths, ['/.gitignore', '/a.ts']);
+});
+
+test('a folder inside a repository obeys the repository', async (t) => {
+  const mono = tempDir(t, 'mono');
+  repo(mono);
+  put(mono, {
+    '.gitignore': '.env\ndist/\n',
+    'packages/app/.env': SECRET,
+    'packages/app/a.ts': 'a',
+    'packages/app/dist/out.js': SECRET,
+    'packages/other/b.ts': 'b',
+  });
+  symlinkSync('../other/b.ts', join(mono, 'packages/app/to-sibling'));
+  const app = join(mono, 'packages/app');
+  const dev = await serve(t, app);
+  assert.equal((await dev.blob('/.env')).status, 404);
+  assert.equal((await dev.blob('/dist/out.js')).status, 404);
+  assert.equal((await dev.blob('/to-sibling')).status, 404, 'outside the served folder');
+  assert.deepEqual((await dev.tree()).paths, ['/a.ts']);
+  // A repository git refuses to open is not the same as no repository.
+  writeFileSync(join(mono, '.git', 'config'), 'not a config [');
+  assert.equal((await dev.blob('/.env')).status, 503);
+});
+
+test('a tracked file whose folder became a link is not listed', async (t) => {
+  const root = tempDir(t, 'swap');
+  const outside = tempDir(t, 'swap-out');
+  put(outside, { 'a.ts': SECRET });
+  repo(root);
+  put(root, { 'lib/a.ts': 'a', 'b.ts': 'b' });
+  git(root, 'add', '.');
+  rmSync(join(root, 'lib'), { recursive: true });
+  symlinkSync(outside, join(root, 'lib'));
+  const dev = await serve(t, root);
+  assert.deepEqual((await dev.tree()).paths, ['/b.ts']);
+  assert.notEqual((await dev.blob('/lib/a.ts')).status, 200);
+});
+
+test('a path with pathspec magic is a file name', async (t) => {
+  const root = tempDir(t, 'magic');
+  repo(root);
+  put(root, { '.gitignore': ':(top)secret\n*.key\n', ':(top)secret': SECRET, 'a*.key': SECRET, 'b[1].ts': 'b' });
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/:(top)secret')).status, 404);
+  assert.equal((await dev.blob('/a*.key')).status, 404);
+  assert.equal((await dev.blob('/b[1].ts')).status, 200);
+});
+
+test('announceable drops hidden and ignored names, and keeps the rest', (t) => {
+  const root = linkedProject(t);
+  const filter = createTreeFilter(root, () => {});
+  assert.deepEqual(
+    filter.announceable(['src/App.tsx', '.env', 'nested/.git/config', '.GIT/index', 'new.ts']),
+    ['src/App.tsx', 'new.ts'],
+  );
+});
+
+test('the errors logged in one session are bounded, and hold no control characters', (t) => {
+  const root = linkedProject(t);
+  symlinkSync('private', join(root, 'linkdir'));
+  const lines = [];
+  const filter = createTreeFilter(root, (line) => lines.push(line));
+  assert.equal(filter.resolve('linkdir/\u001b[2J').kind, 'unknown');
+  assert.ok(!/[\u0000-\u001f]/.test(lines[0]), JSON.stringify(lines[0]));
+  for (let i = 0; i < 60; i++) filter.resolve(`linkdir/${i}`);
+  assert.equal(lines.length, 50);
+});
+
+const runDevUntilExit = (root) =>
+  spawnSync(process.execPath, [CLI_ENTRY, 'dev', root, '--port', '0', '--json'], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+
+test('dev does not start in a folder git ignores', (t) => {
+  const mono = tempDir(t, 'ignored');
+  repo(mono);
+  put(mono, { '.gitignore': 'packages/app/\n', 'packages/app/a.ts': 'a', 'b.ts': 'b' });
+  const run = runDevUntilExit(join(mono, 'packages/app'));
+  assert.notEqual(run.status, 0);
+  assert.equal(run.signal, null, 'it stopped by itself');
+  assert.match(run.stderr, /git ignores .*packages\/app/);
+  assert.equal(run.stdout, '');
+});
+
+test('dev starts under an allow-list .gitignore and in an empty repository (IR-239)', async (t) => {
+  const listed = tempDir(t, 'allow');
+  repo(listed);
+  put(listed, { '.gitignore': '*\n!src/\n!src/**\n', 'src/a.ts': 'a', '.env': SECRET });
+  assert.equal(ignoredRootProblem(listed), null);
+  const dev = await serve(t, listed);
+  assert.deepEqual((await dev.tree()).paths, ['/src/a.ts']);
+  assert.equal((await dev.blob('/.env')).status, 404);
+
+  const empty = tempDir(t, 'empty');
+  repo(empty);
+  assert.equal(ignoredRootProblem(empty), null);
+  assert.equal(ignoredRootProblem(tempDir(t, 'plain')), null);
+});
+
+test('dev names every TLS key it would serve, at any depth, and none that git ignores', (t) => {
+  const files = {
+    'mac.tail1.ts.net.key': SECRET,
+    'packages/app/mac.tail1.ts.net.key': SECRET,
+    'private/mac.tail1.ts.net.key': SECRET,
+    'src/a.ts': 'a',
+  };
+  const both = ['mac.tail1.ts.net.key', 'packages/app/mac.tail1.ts.net.key'];
+  const root = tempDir(t, 'keys');
+  repo(root);
+  put(root, { ...files, '.gitignore': 'private/\n' });
+  assert.deepEqual(leftoverTlsKeys(root), both);
+
+  const plain = tempDir(t, 'keys-plain');
+  put(plain, files);
+  assert.deepEqual(leftoverTlsKeys(plain), [...both, 'private/mac.tail1.ts.net.key']);
+
+  // The start itself says so; the bad port ends it before it serves.
+  const run = spawnSync(process.execPath, [CLI_ENTRY, 'dev', root, '--port', 'none'], { encoding: 'utf8' });
+  for (const key of both) assert.ok(run.stderr.includes(`${join(root, key)} looks like a TLS key`), run.stderr);
+});

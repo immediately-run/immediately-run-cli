@@ -7,6 +7,7 @@
  *   GET  /blob?path=/x  → raw file bytes
  *   GET  /meta          → { gitRemote?, headSha?, defaultBranch? }  (best effort)
  *   GET  /watch         → SSE stream of { eventType, path }
+ *   POST /pair          → { server, protocol, namespace, token }  (tailnet only)
  *   OPTIONS *           → CORS + Private Network Access preflight
  *
  * With an {@link DevServerOptions.bridge} attached (R3-76 /
@@ -30,7 +31,9 @@
  * instead serves HTTPS on the tailnet interface IP (never `0.0.0.0`) using the
  * supplied `tailscale cert`, and the Host-header pin matches the MagicDNS
  * hostname instead of loopback. Every other §8 guard (token, Origin, path jail,
- * read-only) is unchanged — the tailnet only swaps the network boundary.
+ * read-only) is unchanged — the tailnet only swaps the network boundary. The
+ * token is then handed out by `POST /pair`, to the user's own devices, for a
+ * one-time code.
  *
  * The SSE watcher uses fs.watch(root, { recursive: true }) — native on macOS
  * and Windows; on Linux recursive watch requires Node >= 20.
@@ -39,18 +42,20 @@
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { Readable } from 'node:stream';
-import { watch as fsWatch, statSync, createReadStream, readdirSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { watch as fsWatch, statSync, createReadStream } from 'node:fs';
 import * as path from 'node:path';
 
 import {
   defaultBranchOf,
   git,
   headCommitSha,
-  isGitRepo,
   stripRemoteCredentials,
 } from './git.js';
 import type { AgentBridge } from './bridge.js';
+import { checkPeer, type PeerGateConfig } from './gitServe/peerGate.js';
+import { spendPairingCodeLocked } from './pairingCode.js';
+import { withDirLockAsync } from './privateDir.js';
+import { createTreeFilter, isHiddenByName } from './treeFilter.js';
 import { isAllowedHost, LOOPBACK_HOSTS, listenTracked, readCappedBody } from './localServer.js';
 import {
   type LlmUpstream,
@@ -98,7 +103,20 @@ export interface DevServerOptions {
     address: string; // tailnet interface IP to listen on (never 0.0.0.0)
     cert: string | Buffer;
     key: string | Buffer;
+    pairing: DevPairing;
   };
+}
+
+/** `POST /pair` (LOCAL_DEVELOPMENT_SPEC §9.1): how a browser on another device
+ *  gets the session token, which no link carries. */
+export interface DevPairing {
+  /** The private folder `dev pair` writes this project's code in. */
+  dir: string;
+  /** The namespace this session's link names: the host stores the connection by it. */
+  namespace: string;
+  peerGate: PeerGateConfig;
+  /** The clock the code's expiry is read against (tests). */
+  now?: () => number;
 }
 
 /** `/agent/result` + `/agent/catalog` body cap — bridge payloads are small JSON;
@@ -118,12 +136,6 @@ export interface DevServerHandle {
 // Shutdown and the shared listener guards live in localServer.ts (shared with
 // git-serve and local companions); re-exported here for existing importers.
 export { SHUTDOWN_GRACE_MS, runUntilShutdown, LOOPBACK_HOSTS, isAllowedHost } from './localServer.js';
-
-export interface TreeFile {
-  path: string; // repo-relative, leading slash, '/'-separated
-  size: number;
-  type: 'blob';
-}
 
 /** Provider-protocol version reported by `GET /health` (LOCAL_DEVELOPMENT_SPEC
  *  §6.3, A3). Additive-only bumps, so the host can detect version skew. */
@@ -158,102 +170,12 @@ export const resolveSafe = (root: string, p: unknown): string => {
   return abs;
 };
 
-// --- working-tree listing ----------------------------------------------------
-
-// `git ls-files -co --exclude-standard` lists the working tree (tracked +
-// untracked) honoring .gitignore — unlike `ls-tree HEAD`, it sees uncommitted
-// files, which are the whole point of `dev`. Non-git directories fall back to a
-// plain walk that skips `.git` and `node_modules`.
-const gitListFiles = (root: string): string[] =>
-  git(root, ['ls-files', '-co', '--exclude-standard', '-z'])
-    .split('\0')
-    .filter(Boolean);
-
-const WALK_SKIP = new Set(['.git', 'node_modules']);
-
-const walkFiles = (root: string, dir = '', out: string[] = []): string[] => {
-  const entries = readdirSync(path.join(root, dir), { withFileTypes: true });
-  for (const entry of entries) {
-    if (WALK_SKIP.has(entry.name)) continue;
-    const rel = dir ? `${dir}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) walkFiles(root, rel, out);
-    else if (entry.isFile()) out.push(rel);
-  }
-  return out;
-};
-
-// `cap` (LD2-5) stops collection one past the limit so the caller can detect an
-// overflow and answer an explicit error instead of silently truncating.
-export const listWorkingTreeFiles = (root: string, cap = MAX_TREE_ENTRIES): TreeFile[] => {
-  const rels = isGitRepo(root) ? gitListFiles(root) : walkFiles(root);
-  const files: TreeFile[] = [];
-  for (const rel of new Set(rels)) {
-    try {
-      // statSync follows symlinks; isFile() drops directories/specials. A
-      // listed-but-deleted tracked file fails stat and is skipped.
-      const st = statSync(path.join(root, rel));
-      if (!st.isFile()) continue;
-      files.push({ path: '/' + rel.split(path.sep).join('/'), size: st.size, type: 'blob' });
-      if (files.length > cap) break; // overflow sentinel: cap+1 entries → 413
-    } catch {
-      /* deleted since listing */
-    }
-  }
-  files.sort((a, b) => (a.path < b.path ? -1 : 1));
-  return files;
-};
-
-// Is a repo-relative path gitignored? Used to filter /watch events for files
-// that postdate the last /tree listing. exit 0 = ignored, exit 1 = not.
-const isGitIgnored = (root: string, rel: string): boolean => {
-  try {
-    execFileSync('git', ['-C', root, 'check-ignore', '-q', '--', rel], {
-      stdio: ['ignore', 'ignore', 'ignore'],
-    });
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-// LD2-4: the gitignore check for a WHOLE batch in a single `git check-ignore`
-// subprocess (NUL-delimited stdin/stdout), so a burst of events costs O(1) git
-// invocations regardless of event count — never one spawn per event. Returns the
-// subset of `rels` that git ignores. Fail-open (empty) on any error: a stray
-// gitignored path leaking onto /watch is informational (`/blob` still 404s it via
-// the per-request `isHiddenPath`), and the watcher must never wedge.
-const batchGitIgnored = (root: string, rels: readonly string[]): Set<string> => {
-  if (rels.length === 0) return new Set();
-  try {
-    const out = execFileSync('git', ['-C', root, 'check-ignore', '-z', '--stdin'], {
-      input: rels.join('\0') + '\0',
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
-    return new Set(out.toString('utf8').split('\0').filter(Boolean));
-  } catch {
-    // exit 1 = nothing ignored (no stdout); any other failure → fail-open.
-    return new Set();
-  }
-};
-
-// The cheap, subprocess-free half of `isHiddenPath`: VCS/dependency noise
-// (`.git/`, `node_modules`). Safe to run per-event on the /watch hot path.
-const isVcsNoise = (rel: string): boolean =>
-  rel === '.git' || rel.startsWith('.git/') || rel.split('/').includes('node_modules');
-
-// A repo-relative path the `/tree` filter hides — VCS/dependency noise (`.git/`,
-// `node_modules`) plus anything `.gitignore`'d (`.env` the canonical example).
-// `/blob` must 404 these (LD-5) and `/watch` must not emit them: a token-holder
-// must not read through `/blob` what `/tree` omits. Single source for both paths.
-const isHiddenPath = (root: string, rel: string, inGitRepo: boolean): boolean => {
-  if (isVcsNoise(rel)) return true;
-  if (inGitRepo && isGitIgnored(root, rel)) return true;
-  return false;
-};
-
 // --- request guard -----------------------------------------------------------
 
 const CORS_MAX_AGE = '600';
+
+/** The body of a 503: git could not say whether the file is hidden (D-LD-3). */
+const IGNORE_CHECK_FAILED = 'could not check .gitignore';
 
 // LD-1 DNS-rebinding defense (LOCAL_DEVELOPMENT_SPEC §8). The server binds
 // 127.0.0.1, so the only legitimate `Host` names a loopback host. A malicious
@@ -312,6 +234,37 @@ const sendJson = (
   res.end(JSON.stringify(body));
 };
 
+/** Who answers `/pair`: the host reads it before anything else in the answer. */
+export const DEV_SERVER = 'dev';
+
+/**
+ * Exchanges a pairing code for the session token. The peer gate runs first, so a
+ * device that is not the user's own learns nothing and spends no attempt: that is
+ * what makes a short code safe.
+ */
+const answerPair = async (
+  req: http.IncomingMessage,
+  token: string,
+  pairing: DevPairing,
+): Promise<{ status: number; body: Record<string, unknown> }> => {
+  const who = { server: DEV_SERVER, protocol: DEV_PROTOCOL_VERSION };
+  const refuse = (status: number, reason: string) => {
+    console.error(`Refused to pair ${req.socket.remoteAddress ?? 'an unknown address'} (${reason}).`);
+    return { status, body: { ...who, reason } };
+  };
+  const peer = await checkPeer(req.socket.remoteAddress, pairing.peerGate);
+  if (!peer.ok) return refuse(403, peer.reason);
+  const code = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '')?.[1];
+  if (code === undefined) return refuse(401, 'code');
+  const now = (pairing.now ?? Date.now)();
+  const spent = await withDirLockAsync(pairing.dir, () =>
+    spendPairingCodeLocked(pairing.dir, code, now),
+  );
+  if (!spent.ok) return refuse(401, 'code');
+  console.error(`Paired a browser at ${req.socket.remoteAddress}.`);
+  return { status: 200, body: { ...who, namespace: pairing.namespace, token } };
+};
+
 // Read a capped JSON request body for the authenticated bridge POSTs; the
 // Host/Origin/token guard has already run.
 const readJsonBody = async (
@@ -331,7 +284,7 @@ const readJsonBody = async (
 
 export const startDevServer = async (opts: DevServerOptions): Promise<DevServerHandle> => {
   const root = path.resolve(opts.root);
-  const inGitRepo = isGitRepo(root);
+  const filter = createTreeFilter(root);
   const maxTreeEntries = opts.maxTreeEntries ?? MAX_TREE_ENTRIES;
   const maxBlobBytes = opts.maxBlobBytes ?? MAX_BLOB_BYTES;
 
@@ -372,7 +325,15 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
 
   const origins = admittedOrigins(opts.origin);
   const handler: http.RequestListener = (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    // A request target the URL parser refuses (`//`, for one) is a 400, never a throw: any
+    // page can send one, and nothing above this catches it.
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    } catch {
+      sendJson(res, 400, { error: 'malformed request target' });
+      return;
+    }
     const requestOrigin = req.headers.origin;
 
     // LD-1: pin the Host to the bound name on the accepting port BEFORE anything
@@ -401,7 +362,8 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
     // browser cross-origin POST is preflighted, so its OPTIONS must advertise
     // POST + Content-Type or the forwarder's fetch is blocked (found in live
     // testing — the Node-fetch unit test isn't preflighted, so it missed this).
-    const authedPost = !!opts.bridge || !!opts.llm || url.pathname === '/debug';
+    const pairing = url.pathname === '/pair' ? opts.bind?.pairing : undefined;
+    const authedPost = !!opts.bridge || !!opts.llm || url.pathname === '/debug' || !!pairing;
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         ...cors,
@@ -411,6 +373,20 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
         'Access-Control-Max-Age': CORS_MAX_AGE,
       });
       res.end();
+      return;
+    }
+
+    // `/pair` is the one route the token does not guard: it is where a browser
+    // gets it. It exists on a tailnet bind only.
+    if (pairing && req.method === 'POST') {
+      req.resume(); // the route reads no body
+      answerPair(req, opts.token, pairing).then(
+        ({ status, body }) => sendJson(res, status, body, cors),
+        (err: unknown) => {
+          console.error(`Pairing failed: ${err instanceof Error ? err.message : String(err)}`);
+          sendJson(res, 500, { error: 'pairing failed' }, cors);
+        },
+      );
       return;
     }
 
@@ -628,10 +604,13 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
           return;
         }
         case '/tree': {
-          // LD2-5: cap the listing. `listWorkingTreeFiles` returns cap+1 on
-          // overflow → answer an explicit error naming the cap, never a silent
-          // truncation that would hide files from the in-browser tree.
-          const files = listWorkingTreeFiles(root, maxTreeEntries);
+          const files = filter.list(maxTreeEntries);
+          if (files === null) {
+            sendJson(res, 503, { error: IGNORE_CHECK_FAILED }, cors);
+            return;
+          }
+          // LD2-5: an explicit error naming the cap, never a silent truncation
+          // that would hide files from the in-browser tree.
           if (files.length > maxTreeEntries) {
             sendJson(
               res,
@@ -646,17 +625,22 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
         }
         case '/blob': {
           const abs = resolveSafe(root, url.searchParams.get('path'));
-          // LD-5: never serve a path `/tree` hides (`.gitignore`'d — e.g. `.env` —
-          // plus `.git/`, `node_modules`). Answer the SAME 404 as an absent file so
-          // a token-holder gets no existence oracle for hidden paths.
           const rel = path.relative(root, abs).split(path.sep).join('/');
-          if (isHiddenPath(root, rel, inGitRepo)) {
+          // LD-5: a hidden file gets the SAME 404 as an absent one, so a
+          // token-holder cannot ask which hidden files exist. The 503 comes
+          // before the file is looked at, so it does not say either (D-LD-3).
+          const found = filter.resolve(rel);
+          if (found.kind === 'unknown') {
+            sendJson(res, 503, { error: IGNORE_CHECK_FAILED }, cors);
+            return;
+          }
+          if (found.kind === 'absent') {
             sendJson(res, 404, { error: 'not found' }, cors);
             return;
           }
           let st;
           try {
-            st = statSync(abs); // existence + size + type in one syscall
+            st = statSync(found.file); // existence + size + type in one syscall
           } catch {
             sendJson(res, 404, { error: 'not found' }, cors);
             return;
@@ -681,14 +665,14 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
             'Content-Length': String(st.size),
             ...cors,
           });
-          const stream = createReadStream(abs);
+          const stream = createReadStream(found.file);
           stream.on('error', () => res.destroy()); // existence was checked; rare
           stream.pipe(res);
           return;
         }
         case '/meta': {
           const meta: { gitRemote?: string; headSha?: string; defaultBranch?: string } = {};
-          if (inGitRepo) {
+          if (filter.inRepo) {
             // LD2-2: credential-strip before it leaves loopback — a remote may
             // embed a token in its userinfo; the raw string never crosses.
             try { meta.gitRemote = stripRemoteCredentials(git(root, ['remote', 'get-url', 'origin'])); } catch { /* no remote */ }
@@ -743,10 +727,9 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
             if (pending.size === 0) return;
             const batch = [...pending];
             pending.clear();
-            const rels = batch.map(([rel]) => rel);
-            const ignored = inGitRepo ? batchGitIgnored(root, rels) : new Set<string>();
+            const shown = new Set(filter.announceable(batch.map(([rel]) => rel)));
             for (const [rel, eventType] of batch) {
-              if (ignored.has(rel)) continue;
+              if (!shown.has(rel)) continue;
               res.write(`data: ${JSON.stringify({ eventType, path: `/${rel}` })}\n\n`);
             }
           };
@@ -755,7 +738,7 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
             const rel = String(filename).split(path.sep).join('/');
             // Cheap, subprocess-free drop of VCS/dependency noise on the hot path;
             // the gitignore check is deferred to the once-per-batch flush.
-            if (isVcsNoise(rel)) return;
+            if (isHiddenByName(rel)) return;
             pending.set(rel, eventType); // last write per path wins
             if (!timer) timer = setTimeout(flush, WATCH_COALESCE_MS);
           });

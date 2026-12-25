@@ -7,7 +7,9 @@
  * values out of the hash and strips them before any sandbox frame is created.
  * `dev`, `agent`, `llm` and `git-serve` each build a different path in front of
  * that fragment; the fragment itself is written here and nowhere else, so its
- * two parameter names cannot drift between commands.
+ * two parameter names cannot drift between commands. It names a loopback
+ * endpoint only: a link to a tailnet server travels between devices, so it never
+ * carries a token (D-LD-4).
  */
 
 const trimOrigin = (origin: string): string => origin.replace(/\/+$/, '');
@@ -15,6 +17,17 @@ const trimOrigin = (origin: string): string => origin.replace(/\/+$/, '');
 /** The connection locator: `#ir-endpoint=…&ir-token=…`, both values encoded. */
 export const locatorFragment = (endpoint: string, token: string): string =>
   `#ir-endpoint=${encodeURIComponent(endpoint)}&ir-token=${encodeURIComponent(token)}`;
+
+/** Adds directives that are not credentials (`ir-dev-region`, `ir-llm-model` …) to
+ *  a link, whether or not it carries a locator. */
+export const withDirectives = (url: string, directives: Readonly<Record<string, string>>): string =>
+  Object.entries(directives).reduce(
+    (link, [name, value]) => `${link}${link.includes('#') ? '&' : '#'}${name}=${encodeURIComponent(value)}`,
+    url,
+  );
+
+/** A link to `<origin>/<path>` with no fragment. */
+export const buildPlainLink = (origin: string, path: string): string => `${trimOrigin(origin)}/${path}`;
 
 /**
  * A link to `<origin>/<path>` carrying the locator. `path` has no leading slash
@@ -25,7 +38,7 @@ export const buildLocatorLink = (
   path: string,
   endpoint: string,
   token: string,
-): string => `${trimOrigin(origin)}/${path}${locatorFragment(endpoint, token)}`;
+): string => `${buildPlainLink(origin, path)}${locatorFragment(endpoint, token)}`;
 
 /** The editor route of a provider mount, with no leading slash. */
 const providerPath = (provider: string, namespace: string, repository: string, ref: string): string =>
@@ -34,7 +47,7 @@ const providerPath = (provider: string, namespace: string, repository: string, r
 /**
  * A provider link with NO fragment, for a server that hands the page no
  * locator: on a tailnet the host finds the endpoint and credential in the
- * connection the user made (GIT_SERVE_SPEC R-GS-9).
+ * connection the user made (GIT_SERVE_SPEC R-GS-9, LOCAL_DEVELOPMENT_SPEC §9.1).
  */
 export const buildProviderLink = (
   origin: string,
@@ -42,7 +55,7 @@ export const buildProviderLink = (
   namespace: string,
   repository: string,
   ref: string,
-): string => `${trimOrigin(origin)}/${providerPath(provider, namespace, repository, ref)}`;
+): string => buildPlainLink(origin, providerPath(provider, namespace, repository, ref));
 
 /**
  * A link that opens a provider mount in the editor:
