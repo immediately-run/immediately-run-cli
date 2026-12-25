@@ -130,7 +130,7 @@ export const resolveAllowLogins = (
 ): Set<number> => {
   if (identity.tagged && logins.length === 0) {
     throw new Error(
-      'This node is tagged, so it has no user of its own to serve. Start git-serve with ' +
+      'This node is tagged, so it has no user of its own to serve. Start again with ' +
         'at least one --allow-login <login>.',
     );
   }

@@ -12,19 +12,37 @@
 import { existsSync, statSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { openInBrowser } from '../openInBrowser.js';
-import { basename, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 import { startDevServer, runUntilShutdown, DEFAULT_ORIGIN, type DevServerOptions } from '../devServer.js';
+import { ignoredRootProblem } from '../treeFilter.js';
 import type { LlmUpstream } from '../llmProxy.js';
 import { flagValue, type ParsedArgs } from '../args.js';
-import { resolveTailscaleCert, tailscaleSelf } from '../tailscale.js';
-import { buildLocatorLink, buildProviderDeepLink } from '../deepLink.js';
+import { ensureDevDir, ensureProjectDir, leftoverTlsKeys, refuseInsideProject } from '../devState.js';
+import { PAIRING_TTL_MS, mintPairingCode } from '../pairingCode.js';
+import { allowLoginFlags, joinTailnet } from '../tailnet.js';
+import { resolveTailscaleCert } from '../tailscale.js';
+import {
+  buildLocatorLink,
+  buildPlainLink,
+  buildProviderDeepLink,
+  buildProviderLink,
+  withDirectives,
+} from '../deepLink.js';
 
 export const DEV_USAGE = `Usage: immediately.run dev [repo-path] [options]
+       immediately.run dev pair [repo-path] [--json]
 
 Serve the project's working tree to hosted immediately.run and print the deep
 link that loads it (no commit, no push). Keep this process running while the
 page is open.
+
+Commands:
+  pair [repo-path]          Print a new one-time pairing code for a running
+                            \`dev --bind tailscale\` of this project. The old
+                            code stops working. With --json, one line:
+                            { code, expiresAt }. (To serve a folder named
+                            "pair", write \`dev ./pair\`.)
 
 Arguments:
   repo-path                 Path to the project directory (default: cwd)
@@ -44,11 +62,22 @@ Options:
   --bind <where>            'localhost' (default; Chrome/Firefox, same machine)
                             or 'tailscale' to serve HTTPS on the tailnet
                             interface for cross-machine / iPhone-Safari use (§9.1).
+                            The link then carries no credential: enter the
+                            printed endpoint and one-time pairing code under
+                            Settings > Local endpoints in the other browser.
+                            Only devices signed in to the tailnet as you can
+                            pair. A browser on this machine cannot; use 'dev'
+                            without --bind for it.
+  --allow-login <login>     With --bind tailscale, also let devices of this
+                            tailnet user pair (repeatable). Required when this
+                            node is itself tagged.
   --host <magicdns>         Override the MagicDNS hostname for --bind tailscale
                             (default: this node's tailnet name).
   --cert <path>             TLS cert (.crt) for --bind tailscale; its .key sibling
-                            is used for the private key. Default: look for
-                            <host>.crt/.key, else mint via \`tailscale cert\`.
+                            is used for the private key, and must not be in the
+                            project. Default: <host>.crt/.key in
+                            ~/.immediately-run/dev/, minted there via
+                            \`tailscale cert\` when absent or expired.
   --origin <url>            Allowed browser origin and deep-link base
                             (default: https://immediately.run; use
                             https://local.immediately.run against the local stack).
@@ -86,9 +115,12 @@ Options:
   --llm-auth-scheme <s>     Scheme prefix for the key (default: Bearer; '' = raw).
                             (--llm-* also read from IR_DEV_LLM_URL / _MODEL / _KEY /
                             _AUTH_HEADER / _AUTH_SCHEME, so CI needs no flags.)
-  --open                    Open the deep link in the default browser
+  --open                    Open the deep link in the default browser (not with
+                            --bind tailscale)
   --json                    Print one machine-readable JSON line to stdout
-                            ({ url, endpoint, token, port }); diagnostics → stderr
+                            ({ url, endpoint, token, port }); diagnostics → stderr.
+                            With --bind tailscale there is no token: the line has
+                            { url, endpoint, port, code } instead
   -h, --help                Show this help`;
 
 export const DEFAULT_PORT = 7700;
@@ -210,8 +242,8 @@ export const identityHash8 = (root: string, salt = ''): string =>
 
 // The connection locator rides the URL fragment — never sent to any server —
 // because the path charset can't carry it (LOCAL_DEVELOPMENT_SPEC §6.4). The
-// `endpoint` is `http://127.0.0.1:<port>` for a loopback bind, or the real
-// `https://<magicdns>:<port>` tailnet URL under `--bind tailscale` (§9.1).
+// `endpoint` is always `http://127.0.0.1:<port>`: a tailnet link carries no
+// locator (§9.1, D-LD-4).
 export const buildDeepLink = (
   origin: string,
   namespace: string,
@@ -292,18 +324,81 @@ export const buildRegionDeepLink = (
   token: string,
   previewPath: string,
 ): string =>
-  buildLocatorLink(origin, previewPath, endpoint, token) +
-  `&ir-dev-region=${encodeURIComponent(region)}&ir-dev-source=${encodeURIComponent(source)}`;
+  withDirectives(buildLocatorLink(origin, previewPath, endpoint, token), regionDirectives(region, source));
+
+const regionDirectives = (region: string, source: string): Record<string, string> => ({
+  'ir-dev-region': region,
+  'ir-dev-source': source,
+});
+
+const projectRoot = (path: string | undefined): string => {
+  const root = resolve(path ?? process.cwd());
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    throw new Error(`${root} is not a directory`);
+  }
+  return root;
+};
+
+/** `dev pair [<repo-path>]`: print a new code for a running tailnet `dev`. */
+export const runDevPair = (args: ParsedArgs): number => {
+  const { code, expiresAt } = mintPairingCode(ensureProjectDir(projectRoot(args.positionals[1])), 'read');
+  if (args.flags.json === true) {
+    process.stdout.write(JSON.stringify({ code, expiresAt }) + '\n');
+  } else {
+    printCode(code);
+  }
+  return 0;
+};
+
+const printCode = (code: string): void => {
+  console.log(`Pairing code: ${code}`);
+  console.log(
+    `Valid for ${PAIRING_TTL_MS / 60000} minutes, for one browser. Enter it with the endpoint ` +
+      'under Settings > Local endpoints.',
+  );
+};
+
+/** Everything a tailnet session needs before the server starts. */
+const bindTailnet = async (
+  args: ParsedArgs,
+  root: string,
+  namespace: string,
+): Promise<NonNullable<DevServerOptions['bind']>> => {
+  if (args.flags.open) {
+    throw new Error(
+      '--open does not work with --bind tailscale: a browser on this machine cannot pair with ' +
+        'it. For a browser on this machine, run dev without --bind.',
+    );
+  }
+  // The folder is checked before anything is written or asked.
+  const dir = ensureDevDir(root);
+  const { bin, host, address, peerGate } = await joinTailnet(
+    flagValue(args.flags, 'host'),
+    allowLoginFlags(args),
+  );
+  const { cert, key, keyPath } = resolveTailscaleCert(host, [dir], {
+    certPath: flagValue(args.flags, 'cert'),
+    bin,
+  });
+  refuseInsideProject('The TLS key', keyPath, root);
+  return { host, address, cert, key, pairing: { dir: ensureProjectDir(root), namespace, peerGate } };
+};
 
 export const runDev = async (args: ParsedArgs): Promise<number> => {
   if (args.flags.help || args.flags.h) {
     console.log(DEV_USAGE);
     return 0;
   }
+  if (args.positionals[0] === 'pair') return runDevPair(args);
 
-  const root = resolve(args.positionals[0] ?? process.cwd());
-  if (!existsSync(root) || !statSync(root).isDirectory()) {
-    throw new Error(`${root} is not a directory`);
+  const root = projectRoot(args.positionals[0]);
+  const ignoredRoot = ignoredRootProblem(root);
+  if (ignoredRoot !== null) throw new Error(ignoredRoot);
+  for (const name of leftoverTlsKeys(root)) {
+    console.error(
+      `warning: ${join(root, name)} looks like a TLS key an earlier version of dev left in the ` +
+        'project, where the page can read it. Delete it and its .crt; dev keeps its own elsewhere now.',
+    );
   }
 
   const portFlag = flagValue(args.flags, 'port');
@@ -330,6 +425,9 @@ export const runDev = async (args: ParsedArgs): Promise<number> => {
   const bindMode = (flagValue(args.flags, 'bind') ?? 'localhost').toLowerCase();
   if (bindMode !== 'localhost' && bindMode !== 'tailscale') {
     throw new Error(`Invalid --bind: ${bindMode} (expected 'localhost' or 'tailscale')`);
+  }
+  if (bindMode === 'localhost' && allowLoginFlags(args).length > 0) {
+    throw new Error('--allow-login applies to --bind tailscale only.');
   }
 
   // §6.8: serve the working tree as a UI *region* (not the previewed app). The
@@ -361,19 +459,15 @@ export const runDev = async (args: ParsedArgs): Promise<number> => {
   // must present this token (spec §8) — the load-bearing control on both binds.
   const token = randomBytes(24).toString('base64url');
 
-  // Resolve the tailnet binding BEFORE starting the server: discover this node's
-  // MagicDNS name + tailnet IP and its `tailscale cert` (minting one if absent).
-  let bind: DevServerOptions['bind'];
-  let endpointHost: string | undefined;
-  if (bindMode === 'tailscale') {
-    const self = tailscaleSelf();
-    const host = flagValue(args.flags, 'host') ?? self.dnsName;
-    const { cert, key } = resolveTailscaleCert(host, [root, process.cwd()], {
-      certPath: flagValue(args.flags, 'cert'),
-    });
-    bind = { host, address: self.address, cert, key };
-    endpointHost = host;
-  }
+  const projectName = sanitizeProjectName(basename(root));
+  // LD2-1: the namespace carries the invoked-path disambiguator; repository stays
+  // the bare project name (`local/<name>-<hash8>/<name>/live`). R3-422 `--fresh`
+  // salts it with per-run entropy so the host mints a brand-new appKey (no prior
+  // grants/overlay) without the tree having to be copied.
+  const freshSalt = args.flags.fresh === true ? `\u0000fresh:${randomBytes(8).toString('hex')}` : '';
+  const namespace = `${projectName}-${identityHash8(root, freshSalt)}`;
+  // Before the server starts: every reason not to serve on the tailnet.
+  const bind = bindMode === 'tailscale' ? await bindTailnet(args, root, namespace) : undefined;
 
   const handle = await startDevServer({
     root,
@@ -383,32 +477,30 @@ export const runDev = async (args: ParsedArgs): Promise<number> => {
     bind,
     ...(llmConfig ? { llm: llmConfig.upstream } : {}),
   });
-  const projectName = sanitizeProjectName(basename(root));
-  // LD2-1: the namespace carries the invoked-path disambiguator; repository stays
-  // the bare project name (`local/<name>-<hash8>/<name>/live`). R3-422 `--fresh`
-  // salts it with per-run entropy so the host mints a brand-new appKey (no prior
-  // grants/overlay) without the tree having to be copied.
-  const freshSalt = args.flags.fresh === true ? `\u0000fresh:${randomBytes(8).toString('hex')}` : '';
-  const namespace = `${projectName}-${identityHash8(root, freshSalt)}`;
   // The endpoint the iPhone/browser connects to: real https tailnet URL under a
   // tailnet bind, loopback http otherwise.
   const endpoint = bind
-    ? `https://${endpointHost}:${handle.port}`
+    ? `https://${bind.host}:${handle.port}`
     : `http://127.0.0.1:${handle.port}`;
   // §6.8: a --region run flips the deep link — the path is the previewed GitHub
   // app (or empty for the host default landing) and the local source binds to the
   // named UI region via the fragment. Otherwise the local source IS the preview.
-  let url =
-    region !== undefined
-      ? buildRegionDeepLink(
-          origin,
-          `local/${namespace}/${projectName}/live`,
-          region,
-          endpoint,
-          token,
-          previewPath,
-        )
-      : buildDeepLink(origin, namespace, projectName, endpoint, token);
+  // Under a tailnet bind the same link has no locator: it is meant to be sent to
+  // another device, and the host takes the endpoint and token from the connection
+  // the user paired there (§9.1, D-LD-4).
+  const source = `local/${namespace}/${projectName}/live`;
+  let url: string;
+  if (bind) {
+    url =
+      region !== undefined
+        ? withDirectives(buildPlainLink(origin, previewPath), regionDirectives(region, source))
+        : buildProviderLink(origin, 'local', namespace, projectName, 'live');
+  } else {
+    url =
+      region !== undefined
+        ? buildRegionDeepLink(origin, source, region, endpoint, token, previewPath)
+        : buildDeepLink(origin, namespace, projectName, endpoint, token);
+  }
   // R3-77: when the `/llm` proxy is configured, signal the host to route
   // `llm.chat@1` through `${endpoint}/llm` with `ir-transport=llm` (the same param
   // `immediately.run llm` emits), and carry the chosen model as `ir-llm-model`. The
@@ -416,8 +508,11 @@ export const runDev = async (args: ParsedArgs): Promise<number> => {
   // (non-secret) transport flag + model id ride along, beside the host-only `ir-*`
   // params, all stripped before any sandbox handoff.
   if (llmConfig) {
-    url += `&ir-transport=llm&ir-llm-model=${encodeURIComponent(llmConfig.model)}`;
+    url = withDirectives(url, { 'ir-transport': 'llm', 'ir-llm-model': llmConfig.model });
   }
+  // The first code. `dev` never prints a later one by itself, or five wrong
+  // guesses would only buy the next five; `dev pair` prints it when asked.
+  const code = bind ? mintPairingCode(bind.pairing.dir, 'read').code : undefined;
 
   if (args.flags.json === true) {
     // A3 (§10): exactly one JSON line on stdout once listening; everything else
@@ -427,7 +522,8 @@ export const runDev = async (args: ParsedArgs): Promise<number> => {
       JSON.stringify({
         url,
         endpoint,
-        token,
+        // A tailnet session's token leaves this process through `/pair` only.
+        ...(code === undefined ? { token } : { code }),
         port: handle.port,
         ...(region !== undefined ? { region, preview: previewFlag ?? null } : {}),
       }) + '\n',
@@ -439,6 +535,11 @@ export const runDev = async (args: ParsedArgs): Promise<number> => {
       console.log('Fresh identity (--fresh): the host will mint a new appKey with no prior grants.');
     }
     if (bind) console.log(`Bound to the tailnet interface ${bind.address} (tailnet peers only).`);
+    if (code !== undefined) {
+      console.log(`Endpoint: ${endpoint}`);
+      printCode(code);
+      console.log(`For another code: immediately.run dev pair ${root}`);
+    }
     console.log(`Allowed origin: ${origin}`);
     if (llmConfig) {
       console.log(

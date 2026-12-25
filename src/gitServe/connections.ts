@@ -13,24 +13,13 @@
  * its next request (threat_model P3: policy is read at use time).
  */
 
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  linkSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-  writeSync,
-} from 'node:fs';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { hashSecret, isScope, type ConnectionScope } from '../pairingCode.js';
+import { withDirLock, withDirLockAsync, writePrivateFile } from '../privateDir.js';
 import { ensureStateDir, stateDirOf } from './state.js';
-
-export type ConnectionScope = 'read' | 'write';
 
 export interface ConnectionRecord {
   id: string;
@@ -42,12 +31,6 @@ export interface ConnectionRecord {
 }
 
 export const CONNECTIONS_FILE = 'connections.json';
-const FILE_MODE = 0o600;
-
-export const isScope = (v: unknown): v is ConnectionScope => v === 'read' || v === 'write';
-
-export const hashSecret = (secret: string): Buffer =>
-  createHash('sha256').update(secret, 'utf8').digest();
 
 const isConnectionRecord = (v: unknown): v is ConnectionRecord => {
   if (typeof v !== 'object' || v === null) return false;
@@ -61,181 +44,21 @@ const isConnectionRecord = (v: unknown): v is ConnectionRecord => {
   );
 };
 
-/** Replaces a state file in one step, so a reader sees the old file or the new
- *  one and never a half-written one. */
-export const writeStateFile = (root: string, name: string, content: string): void => {
-  const dir = ensureStateDir(root);
-  const tmp = join(dir, `.${name}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
-  writeFileSync(tmp, content, { mode: FILE_MODE, flag: 'wx' });
-  renameSync(tmp, join(dir, name));
-};
-
-const LOCK_FILE = '.lock';
-const LOCK_WAIT_MS = 5000;
-/** A lock in the old format (no holder pid) is stale after this long. */
-const LOCK_STALE_MS = 30_000;
-/** A live holder never holds the lock this long; past it, a reused pid is assumed. */
-const LOCK_ABANDONED_MS = 10 * 60_000;
-
-const sleepSync = (ms: number): void => {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-};
-
-/** A lock file's content, or null when it is gone or unreadable. */
-const readLock = (path: string): string | null => {
-  try {
-    return readFileSync(path, 'utf8');
-  } catch {
-    return null;
-  }
-};
-
-const processAlive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-};
+/** Replaces a state file of `root` in one step. */
+const writeStateFile = (root: string, name: string, content: string): void =>
+  writePrivateFile(ensureStateDir(root), name, content);
 
 /**
- * Whether a lock was left by a holder that can no longer release it. A lock
- * holds `<pid> <nonce>`; it is stale when that process is gone (the state
- * directory is local, so the pid is this machine's). Age alone never makes a
- * live holder's lock stale: a slow holder could release it and another take it
- * between the judgement and the removal (cli#63 review, round 2).
+ * Runs `fn` holding the state directory's lock (`withDirLock`). The two CLI
+ * commands use this blocking form; the server uses `withStateLockAsync`, so a
+ * held lock never stalls its other requests.
  */
-const isStale = (content: string, mtimeMs: number): boolean => {
-  const age = Date.now() - mtimeMs;
-  const m = /^(\d+) [0-9a-f]+$/.exec(content);
-  if (m === null) return age > LOCK_STALE_MS; // the old format, or a half-written lock
-  return !processAlive(Number(m[1])) || age > LOCK_ABANDONED_MS;
-};
-
-/** Creates `path` exclusively with this holder's line; the line, or null if taken. */
-const createLock = (path: string): string | null => {
-  const line = `${process.pid} ${randomBytes(16).toString('hex')}`;
-  let fd: number;
-  try {
-    fd = openSync(path, 'wx', FILE_MODE);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return null;
-    throw e;
-  }
-  try {
-    writeSync(fd, line);
-  } finally {
-    closeSync(fd);
-  }
-  return line;
-};
-
-/** Releases a lock only if it still holds this holder's line. */
-const unlock = (path: string, held: string): void => {
-  if (readLock(path) === held) rmSync(path, { force: true });
-};
-
-/** Whether `path` exists and is stale. */
-const staleAt = (path: string): boolean => {
-  const content = readLock(path);
-  if (content === null) return false;
-  try {
-    return isStale(content, statSync(path).mtimeMs);
-  } catch {
-    return false;
-  }
-};
-
-/** Pin the candidate inode while checking staleness so a competing takeover
- * cannot remove a replacement lock on the strength of the old lock's age. */
-const takeOver = (lock: string): boolean => {
-  const guard = `${lock}.takeover`;
-  try {
-    linkSync(lock, guard);
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return true;
-    if (code !== 'EEXIST') throw e;
-    try {
-      if (Date.now() - statSync(guard).ctimeMs > LOCK_STALE_MS) rmSync(guard);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    }
-    return false;
-  }
-  try {
-    const pinned = statSync(guard, { bigint: true });
-    const content = readLock(guard);
-    if (content === null || !isStale(content, Number(pinned.mtimeMs))) return false;
-    if (statSync(lock, { bigint: true }).ino === pinned.ino) rmSync(lock);
-    return true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    return true;
-  } finally {
-    rmSync(guard, { force: true });
-  }
-};
-
-/** One attempt at the lock: the holder's line when taken, else whether to wait. */
-const tryLock = (lock: string): { held: string } | 'retry' | 'wait' => {
-  const held = createLock(lock);
-  if (held !== null) return { held };
-  if (!staleAt(lock)) return 'wait';
-  return takeOver(lock) ? 'retry' : 'wait';
-};
-
-const busy = (lock: string): Error =>
-  new Error(`${lock} is held by another git-serve process; try again.`);
-
-/**
- * Runs `fn` holding the state directory's lock. The server, `git-serve pair`
- * and `git-serve connections` are separate processes that each read a state
- * file, change it and write it back; without a lock the last writer wins, and a
- * pairing racing a revocation could write the revoked connection back.
- * Not re-entrant: a function that holds the lock calls the unlocked forms.
- * The two CLI commands use this blocking form; the server uses
- * `withStateLockAsync`, so a held lock never stalls its other requests.
- */
-export const withStateLock = <T>(root: string, fn: () => T): T => {
-  const lock = join(ensureStateDir(root), LOCK_FILE);
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    const got = tryLock(lock);
-    if (typeof got === 'object') {
-      try {
-        return fn();
-      } finally {
-        unlock(lock, got.held);
-      }
-    }
-    if (got === 'wait') {
-      if (Date.now() > deadline) throw busy(lock);
-      sleepSync(10);
-    }
-  }
-};
+export const withStateLock = <T>(root: string, fn: () => T): T =>
+  withDirLock(ensureStateDir(root), fn);
 
 /** `withStateLock` for the server: it waits without blocking the event loop. */
-export const withStateLockAsync = async <T>(root: string, fn: () => T): Promise<T> => {
-  const lock = join(ensureStateDir(root), LOCK_FILE);
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    const got = tryLock(lock);
-    if (typeof got === 'object') {
-      try {
-        return fn();
-      } finally {
-        unlock(lock, got.held);
-      }
-    }
-    if (got === 'wait') {
-      if (Date.now() > deadline) throw busy(lock);
-      await new Promise((r) => setTimeout(r, 10));
-    }
-  }
-};
+export const withStateLockAsync = <T>(root: string, fn: () => T): Promise<T> =>
+  withDirLockAsync(ensureStateDir(root), fn);
 
 /** The stored connections. A missing file is no connections; a file that cannot
  *  be read as a list of records is an error, never an empty list. */
