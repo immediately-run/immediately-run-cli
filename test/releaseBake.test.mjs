@@ -77,7 +77,7 @@ describeBake('ensureZip bakes at the pin with the §6.4 sidecar coordinate, and 
   const dir = mkdtempSync(join(tmpdir(), 'ir-bake-registry-'));
   try {
     const entry = { repo: 'github:ir/app', ref: 'main', commit: first };
-    const r1 = await ensureZip(dir, entry, { remoteUrl: url });
+    const r1 = await ensureZip(dir, entry, offlineBake(url));
     assert.equal(r1.reused, false);
     assert.ok(existsSync(r1.path), 'zip written at zips/<ns>/<repo>/<sha>.zip');
     // §6.4: the sidecar names the PIN as both ref and based-on commit — the
@@ -90,7 +90,7 @@ describeBake('ensureZip bakes at the pin with the §6.4 sidecar coordinate, and 
     assert.equal(sidecar.repository, 'app');
     // §3.4 immutability: a resident zip is REUSED, never rebuilt.
     const before = statSync(r1.path).mtimeMs;
-    const r2 = await ensureZip(dir, entry, { remoteUrl: url });
+    const r2 = await ensureZip(dir, entry, offlineBake(url));
     assert.equal(r2.reused, true);
     assert.equal(statSync(r2.path).mtimeMs, before);
   } finally {
@@ -211,6 +211,11 @@ describeBake('validateResidentZip: each sidecar failure leg aborts with its name
 // it with no registry. The CDN root is a dead port, so whatever is bundled came
 // from the installed tree and this CLI's own platform-provided tree.
 const DEAD_CDN = 'http://127.0.0.1:9';
+const offlineBake = (remoteUrl) => ({
+  remoteUrl,
+  cdnRoot: DEAD_CDN,
+  platformCopies: async () => ({ copies: [], failures: [] }),
+});
 const hasNpm = hasBinary('npm');
 
 /** A bare remote holding one commit of an app that depends on `tiny-dep`.
@@ -319,12 +324,15 @@ testNpm('installDependencies: no lockfile is skipped, a lockfile is installed, a
   }
 });
 
-describeBakeNpm('ensureZip installs the pin\'s dependencies and bundles them under .immediately.run/packages/', async () => {
+describeBakeNpm('ensureZip installs the pin\'s dependencies and bundles them under .immediately.run/packages/', async (t) => {
   const { url, bare, commit } = makeAppRemote('good');
   const dir = mkdtempSync(join(tmpdir(), 'ir-bake-deps-registry-'));
   try {
     // The default path: `install` is left on, and nothing is installed in the remote.
-    const r = await ensureZip(dir, { repo: 'github:ir/app', ref: 'main', commit }, { remoteUrl: url, cdnRoot: DEAD_CDN });
+    const opts = offlineBake(url);
+    const copies = t.mock.method(opts, 'platformCopies');
+    const r = await ensureZip(dir, { repo: 'github:ir/app', ref: 'main', commit }, opts);
+    assert.equal(copies.mock.callCount(), 1);
     const bundled = bundledIn(r.path);
     assert.ok(
       bundled.some((p) => p.includes('tiny-dep')),
@@ -344,8 +352,8 @@ describeBake('ensureZip refuses to land a zip whose declared dependencies were n
   try {
     const entry = { repo: 'github:ir/app', ref: 'main', commit };
     await assert.rejects(
-      ensureZip(dir, entry, { remoteUrl: url, cdnRoot: DEAD_CDN }),
-      /declares 1 dependency but none were bundled/,
+      ensureZip(dir, entry, offlineBake(url)),
+      /declares 1 dependency but the dependency bundle was omitted/,
     );
     const zipDir = join(dir, 'zips/ir/app');
     assert.deepEqual(existsSync(zipDir) ? readdirSync(zipDir) : [], [], 'neither the zip nor a staging file is left');
@@ -371,7 +379,7 @@ describeBake('bakeCommittedLocks bakes every committed lock\'s pins once, reuses
     const index = serializeIndex(buildIndex([{ id: 'base', lockText: base }, { id: 'next', lockText: next }]));
     writeFileSync(join(dir, 'index.json'), index);
 
-    const bake = (d, entry) => ensureZip(d, entry, { remoteUrl: url, cdnRoot: DEAD_CDN });
+    const bake = (d, entry) => ensureZip(d, entry, offlineBake(url));
     assert.deepEqual(await bakeCommittedLocks(dir, bake), { baked: 2, reused: 0 });
     assert.deepEqual(readdirSync(join(dir, 'zips/ir/app')).sort(), [`${first}.zip`, `${second}.zip`].sort());
     // A second run finds both resident.
@@ -462,7 +470,7 @@ describeBake('pin-release --bake-only: exit 0 over resident zips with nothing re
     writeFileSync(join(dir, 'base.json'), JSON.stringify(authoring));
     writeFileSync(join(dir, 'base.lock.json'), lock);
     writeFileSync(join(dir, 'index.json'), index);
-    const zip = (await ensureZip(dir, { repo: 'github:ir/app', ref: 'main', commit: first }, { remoteUrl: url, cdnRoot: DEAD_CDN })).path;
+    const zip = (await ensureZip(dir, { repo: 'github:ir/app', ref: 'main', commit: first }, offlineBake(url))).path;
 
     assert.equal(await runPinRelease(parseArgs(['--dir', dir, '--bake-only'])), 0);
     assert.match(logs.join('\n'), /0 baked, 1 reused \(no lock or index written\)/);

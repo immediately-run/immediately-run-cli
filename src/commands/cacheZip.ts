@@ -189,7 +189,8 @@ export interface CacheZipResult {
   selfHostSummary: string;
   // The same two outcomes as data, for a caller that must decide on them rather than
   // print them: how many dependencies the committed package.json declares, and how
-  // many packages were bundled (null when the bundle was omitted, for any reason).
+  // many packages were bundled (null if the bundle was omitted, even if some
+  // independent npm copies could still be written).
   declaredDependencyCount: number;
   bundledPackageCount: number | null;
 }
@@ -835,7 +836,9 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     bundledPackagesSummary += `; ${pruning.summary}`;
   }
 
-  const bundledPackageCount = packages || copies.length ? (packages?.length ?? 0) + copies.length : null;
+  // Release bake reuses a zip forever. Preserve its omission signal even when
+  // a recoverable Pages build can still ship some npm copies.
+  const bundledPackageCount = packages ? packages.length + copies.length : null;
   if (copies.length) {
     const bytes = copies.reduce((sum, c) => sum + c.bytes.byteLength, 0);
     bundledPackagesSummary += `; ${copies.length} carried as npm's own bytes, ${formatBytes(bytes)}`;
@@ -872,7 +875,7 @@ export const buildCacheZip = async (opts: CacheZipOptions): Promise<CacheZipResu
     // index keyed by the CDN key (so the consume side can match a `fetchModule` hit)
     // and the in-zip path. Under the .immediately.run/ allowlist (extra-entry rule + diff
     // exclusion already cover it).
-    if (bundledPackageCount) {
+    if (packages?.length || copies.length) {
       // Listed apart, because a sandbox that predates npm's form would take it for the CDN's.
       const index = {
         cdnVersion: lockset!.cdnVersion,

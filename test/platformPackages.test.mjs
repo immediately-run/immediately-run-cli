@@ -193,6 +193,26 @@ test("the zip carries npm's bytes even when peers' CDN copies are unavailable", 
   }
 });
 
+test('npm copies survive a CDN failure without making a partial zip eligible for release bake', async () => {
+  const root = makeRepo({ react: version('react') });
+  try {
+    // Leave the declared dependency to the CDN stub, which refuses React.
+    const result = await buildCacheZip({
+      repoPath: root, owner: 'o', repository: 'r', ref: 'main', defaultBranch: 'main', out: join(root, 'out.zip'),
+      cdnRoot, artifacts: false, bundlePackages: true,
+      platformCopies: (deps) => copiesOf(deps.filter(({ n }) => n !== 'react')),
+    });
+    const index = JSON.parse(entry(result.outputPath, 'packages/index.json'));
+    assert.ok(index.pinned.some(({ n }) => n === 'core-js'));
+    assert.deepEqual(index.packages, []);
+    assert.match(result.bundledPackagesSummary, /^omitted /);
+    assert.equal(result.declaredDependencyCount, 1);
+    assert.equal(result.bundledPackageCount, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a peer the app's browser field leaves out is not carried", async () => {
   const root = makeRepo({ 'core-js': version('core-js') }, { browser: { react: false, 'react-dom': false } });
   try {

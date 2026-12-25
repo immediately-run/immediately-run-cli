@@ -22,7 +22,7 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { buildCacheZip } from './cacheZip.js';
+import { buildCacheZip, type CacheZipOptions } from './cacheZip.js';
 import type { ReleaseLockEntry } from '../release.js';
 import type { RepoManifest } from '../manifest.js';
 // The sidecar path literal lives once in @immediately-run/platform-constants
@@ -151,6 +151,8 @@ export interface BakeOptions {
   /** Module CDN root for the lockset and bundled packages (tests point it at
    *  a dead port so the bake resolves from the checkout alone). */
   cdnRoot?: string;
+  /** Tests supply npm copies offline, independently of the dependency CDN. */
+  platformCopies?: CacheZipOptions['platformCopies'];
 }
 
 /** Populate the checkout's `node_modules` the way `cache.yml` does before it
@@ -218,12 +220,13 @@ export const ensureZip = async (dir: string, entry: PinnedEntry, opts: BakeOptio
       // cold boot on a pinned release fetches every dependency live.
       bundlePackages: true,
       cdnRoot: opts.cdnRoot,
+      platformCopies: opts.platformCopies,
     });
     if (built.declaredDependencyCount > 0 && built.bundledPackageCount === null) {
       const n = built.declaredDependencyCount;
       throw new Error(
         `pin-release bake: ${ns}/${repo}@${entry.commit} declares ${n} ${n === 1 ? 'dependency' : 'dependencies'} ` +
-          `but none were bundled (lockset: ${built.locksetSummary}; bundled pkgs: ${built.bundledPackagesSummary}) — ` +
+          `but the dependency bundle was omitted (lockset: ${built.locksetSummary}; bundled pkgs: ${built.bundledPackagesSummary}) — ` +
           'not landing a zip that would be reused without them; re-run the bake if that cause was transient',
       );
     }
