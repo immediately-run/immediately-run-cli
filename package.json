@@ -1,6 +1,6 @@
 {
   "name": "@immediately-run/cli",
-  "version": "0.25.0",
+  "version": "0.26.0",
   "description": "Command-line tools for immediately.run: build a pre-cached repository zip (with a contribute manifest sidecar) for fast, rate-limit-free loading, and pin UI release locks for the region registry, and build local companions: typed services on the user's machine that immediately.run apps call with the user's approval.",
   "type": "module",
   "license": "MIT",
@@ -64,6 +64,7 @@
     "access": "public"
   },
   "dependencies": {
+    "@immediately-run/mdx-plugins": "0.8.1",
     "@immediately-run/platform-constants": "0.23.0",
     "@immediately-run/transpiler": "0.13.0",
     "@msgpack/msgpack": "^3.1.3",

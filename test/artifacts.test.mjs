@@ -58,6 +58,18 @@ const makeRepo = (files) => {
   return root;
 };
 
+// Run `fn` with console.warn collected instead of printed.
+const withWarnings = (fn) => {
+  const warnings = [];
+  const warn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    return { result: fn(), warnings };
+  } finally {
+    console.warn = warn;
+  }
+};
+
 test('emits a valid index and byte-identical transpiled output', async () => {
   const root = makeRepo({
     'src/App.tsx': APP_TSX,
@@ -179,58 +191,86 @@ test('emitMdxMetadata — .mdx and .md rows, /app-space-ready keys, empty-frontm
   }
 });
 
-test('emitMdxMetadata — a malformed frontmatter file is omitted, non-fatally', () => {
-  const root = makeRepo({
-    'content/ok.mdx': POST_MDX,
-    'content/bad.mdx': '---\n: : not: valid: yaml\n\t- broken\n---\n\n# bad\n',
-  });
-  try {
-    const { sidecar, skipped } = emitMdxMetadata(root, treeEntries(root));
-    assert.ok('/content/ok.mdx' in sidecar.files);
-    assert.ok(!('/content/bad.mdx' in sidecar.files));
-    assert.equal(skipped.length, 1);
-    assert.equal(skipped[0].path, 'content/bad.mdx');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+// IR-158 — a page whose block the parser rejects has an entry that says so and nothing else,
+// one case per kind of rejection and per extension the sidecar carries.
+const REJECTED_BLOCKS = [
+  { kind: 'yaml', block: ': : not: valid: yaml\n\t- broken', message: /./ },
+  { kind: 'not-a-map', block: '- a\n- b', message: /must be a map of keys, not a list/ },
+  { kind: 'not-json', block: 'title: T\nlimit: .inf', message: /limit/ },
+];
+for (const { kind, block, message } of REJECTED_BLOCKS) {
+  for (const ext of ['mdx', 'md']) {
+    test(`emitMdxMetadata — a .${ext} page rejected as ${kind} gets the marker entry and a warning (IR-158)`, () => {
+      const bad = `content/bad.${ext}`;
+      const root = makeRepo({
+        'content/ok.mdx': POST_MDX,
+        [bad]: `---\n${block}\n---\nintro\n<More />\nrest\n`,
+      });
+      try {
+        const entries = treeEntries(root);
+        const { result, warnings } = withWarnings(() => emitMdxMetadata(root, entries));
+        const { sidecar, count, rejected, skipped } = result;
+        // One bad page does not cost the others their entries.
+        assert.deepEqual(Object.keys(sidecar.files).sort(), [`/${bad}`, '/content/ok.mdx']);
+        assert.equal(count, 2);
 
-// R3-1349 — transpiler 0.10.0 parses frontmatter through mdx-plugins' YAML canon. The
-// input is grove's real layout starter at two commits (test/fixtures/README.md): the
-// unquoted one is a YAML error the sidecar must omit with a warning naming the file and
-// the parser's message; the quoted one must carry the values the live scan stores.
-test('emitMdxMetadata — grove hero.mdx: unquoted (33391ef) omitted with the YAML error, quoted (e017647) kept (R3-1349)', () => {
+        const { srcSha, frontmatter } = sidecar.files[`/${bad}`];
+        assert.equal(srcSha, entries.find((e) => e.path === bad).sha);
+        // The marker alone: no key of the block, and no `excerpt` from `<More />`.
+        assert.deepEqual(Object.keys(frontmatter), ['frontmatterRejected']);
+        const marker = frontmatter.frontmatterRejected;
+        assert.deepEqual(Object.keys(marker), ['kind', 'message', 'line']);
+        assert.equal(marker.kind, kind);
+        assert.match(marker.message, message);
+        assert.ok(marker.line === null || Number.isInteger(marker.line), `line: ${marker.line}`);
+
+        assert.deepEqual(rejected, [{ path: bad, reason: marker.message }]);
+        assert.deepEqual(skipped, []);
+        assert.ok(warnings.some((w) => w.includes(bad) && w.includes(marker.message)), warnings.join('\n'));
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+// R3-1349, IR-158 — grove's real layout starter at two commits (test/fixtures/README.md). The
+// unquoted one is a YAML error. With `render: safe` added it is the page the marker is for: an
+// absent entry reads as "no frontmatter", and Grove then runs the wiki's pages as code.
+test('emitMdxMetadata — grove hero.mdx: unquoted (33391ef) with render: safe marked, quoted (e017647) kept', () => {
   const fixture = (name) => readFileSync(new URL(`./fixtures/grove-hero/${name}`, import.meta.url), 'utf8');
+  const safeHero = fixture('hero-33391ef.mdx').replace(/^---\n/, '---\nrender: safe\n');
+  assert.match(safeHero, /^---\nrender: safe\nlayoutRole: root\n/);
   const root = makeRepo({
-    'content/_layouts/hero.mdx': fixture('hero-33391ef.mdx'),
+    'content/_layouts/hero.mdx': safeHero,
     'content/_layouts/hero-quoted.mdx': fixture('hero-e017647.mdx'),
   });
-  const warnings = [];
-  const warn = console.warn;
-  console.warn = (...args) => warnings.push(args.join(' '));
   try {
-    const { sidecar, skipped } = emitMdxMetadata(root, treeEntries(root));
-    // Unquoted: no row, and a warning that names the file and carries the YAML message.
-    assert.ok(!('/content/_layouts/hero.mdx' in sidecar.files));
-    assert.deepEqual(skipped.map((s) => s.path), ['content/_layouts/hero.mdx']);
-    let yamlMessage;
+    const { result, warnings } = withWarnings(() => emitMdxMetadata(root, treeEntries(root)));
+    const { sidecar, rejected, skipped } = result;
+    // Unquoted: what the sandbox's `deriveFrontmatter` makes of the same bytes, compared as
+    // its spot-check compares them.
+    let error;
     try {
-      parseFrontmatter(fixture('hero-33391ef.mdx'));
+      parseFrontmatter(safeHero);
     } catch (err) {
-      yamlMessage = err.message;
+      error = err;
     }
-    assert.ok(yamlMessage, 'the shared parser rejects the unquoted starter');
-    assert.match(yamlMessage, /^frontmatter \(line 4, column \d+\): /);
-    assert.equal(skipped[0].reason, yamlMessage);
-    const w = warnings.find((x) => x.includes('content/_layouts/hero.mdx'));
-    assert.ok(w && w.includes(yamlMessage), `warning names the file and the YAML error: ${w}`);
-    // Quoted: the row the live scan stores.
-    assert.deepEqual(
-      { layoutRole: sidecar.files['/content/_layouts/hero-quoted.mdx'].frontmatter.layoutRole, nav: sidecar.files['/content/_layouts/hero-quoted.mdx'].frontmatter.nav },
-      { layoutRole: 'root', nav: 'top' },
+    assert.ok(error, 'the shared parser rejects the unquoted starter');
+    assert.match(error.message, /^frontmatter \(line 5, column \d+\): /);
+    assert.equal(
+      JSON.stringify(sidecar.files['/content/_layouts/hero.mdx'].frontmatter),
+      JSON.stringify({ frontmatterRejected: { kind: 'yaml', message: error.message, line: 5 } }),
     );
+    // …and a warning that names the file and carries the YAML message.
+    assert.deepEqual(rejected, [{ path: 'content/_layouts/hero.mdx', reason: error.message }]);
+    assert.deepEqual(skipped, []);
+    const w = warnings.find((x) => x.includes('content/_layouts/hero.mdx'));
+    assert.ok(w && w.includes(error.message), `warning names the file and the YAML error: ${w}`);
+    // Quoted: the row the live scan stores.
+    const { layoutRole, nav } = sidecar.files['/content/_layouts/hero-quoted.mdx'].frontmatter;
+    assert.deepEqual({ layoutRole, nav }, { layoutRole: 'root', nav: 'top' });
   } finally {
-    console.warn = warn;
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -252,40 +292,6 @@ test('emitMdxMetadata — an Open Knowledge Format .md page gets its whole front
     });
     assert.equal(frontmatter.sources.length, 3);
   } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('emitMdxMetadata — a .md page whose frontmatter does not parse is omitted with a warning (R3-1386)', () => {
-  const root = makeRepo({ 'bad.md': '---\n- a\n- b\n---\nbody\n', 'good.md': '---\ntitle: Good\n---\n' });
-  const warnings = [];
-  const warn = console.warn;
-  console.warn = (...args) => warnings.push(args.join(' '));
-  try {
-    const { sidecar, skipped } = emitMdxMetadata(root, treeEntries(root));
-    assert.deepEqual(Object.keys(sidecar.files), ['/good.md']);
-    assert.deepEqual(skipped.map((s) => s.path), ['bad.md']);
-    assert.ok(warnings.some((w) => w.includes('bad.md')));
-  } finally {
-    console.warn = warn;
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-// Review 1-A-0 — the canon also rejects a block that IS valid YAML but not a map. Under
-// 0.9.1 a list block with a `<More />` excerpt gave an `{ excerpt }`-only entry; under
-// 0.10.0 it is omitted with a warning, as the sandbox's live scan now drops it too.
-test('emitMdxMetadata — a list block (valid YAML, not a map) is omitted with its reason (R3-1349)', () => {
-  const root = makeRepo({ 'content/list.mdx': '---\n- a\n- b\n---\nintro\n<More />\nrest\n' });
-  const warn = console.warn;
-  console.warn = () => {};
-  try {
-    const { sidecar, skipped } = emitMdxMetadata(root, treeEntries(root));
-    assert.ok(!('/content/list.mdx' in sidecar.files));
-    assert.equal(skipped.length, 1);
-    assert.match(skipped[0].reason, /must be a map of keys, not a list/);
-  } finally {
-    console.warn = warn;
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -318,6 +324,22 @@ test('cache-zip embeds mdx-metadata.json; --no-mdx-metadata omits it; no-frontma
     assert.throws(() => readEntry(bareZip, '.immediately.run/artifacts/mdx-metadata.json'));
   } finally {
     rmSync(bareRoot, { recursive: true, force: true });
+  }
+
+  // A repo whose only frontmatter is rejected ships one, to say so (IR-158).
+  const badRoot = makeRepo({ 'index.mdx': '---\n- a\n---\n', 'package.json': '{"name":"x"}\n' });
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const badZip = join(badRoot, 'bad.zip');
+    const { mdxMetadataSummary } = await buildCacheZip({ repoPath: badRoot, owner: 'a', repository: 'b', ref: 'main', out: badZip, lockset: false });
+    const sidecar = JSON.parse(readEntry(badZip, '.immediately.run/artifacts/mdx-metadata.json'));
+    assert.equal(sidecar.schemaVersion, 1);
+    assert.equal(sidecar.files['/index.mdx'].frontmatter.frontmatterRejected.kind, 'not-a-map');
+    assert.equal(mdxMetadataSummary, '1 entries (1 rejected)');
+  } finally {
+    console.warn = warn;
+    rmSync(badRoot, { recursive: true, force: true });
   }
 });
 
@@ -422,17 +444,25 @@ test('emitMdxMetadata output is accepted by the shared validator, entry for entr
     'content/post.mdx': POST_MDX,
     'content/other.mdx': '---\ntitle: Other\ntags:\n  - a\n  - b\n---\n\n# other\n',
     'content/page.md': '---\ntitle: Page\nmeta:\n  by: x\n---\n\n# page\n',
+    ...Object.fromEntries(REJECTED_BLOCKS.map(({ kind, block }) => [`rejected/${kind}.mdx`, `---\n${block}\n---\n`])),
   });
   try {
     const entries = treeEntries(root);
-    const { sidecar } = emitMdxMetadata(root, entries);
+    const { sidecar } = withWarnings(() => emitMdxMetadata(root, entries)).result;
 
     // The reader's own verdict on the writer's bytes — the round trip this item is
     // about, minus the transport.
     const verdict = validateMdxMetadataSidecar(JSON.parse(JSON.stringify(sidecar)));
     assert.equal(verdict.ok, true);
     assert.deepEqual(verdict.rejected, []);
-    assert.deepEqual(Object.keys(verdict.sidecar.files).sort(), ['/content/other.mdx', '/content/page.md', '/content/post.mdx']);
+    assert.deepEqual(Object.keys(verdict.sidecar.files).sort(), [
+      '/content/other.mdx',
+      '/content/page.md',
+      '/content/post.mdx',
+      '/rejected/not-a-map.mdx',
+      '/rejected/not-json.mdx',
+      '/rejected/yaml.mdx',
+    ]);
 
     // …and the two confinement properties the sandbox checks ON TOP of the schema,
     // which the writer is the only side able to get right: every key names a manifest
