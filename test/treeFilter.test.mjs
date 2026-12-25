@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startDevServer } from '../dist/devServer.js';
+import { leftoverTlsKeys } from '../dist/devState.js';
 import { createTreeFilter, ignoredRootProblem, isHiddenByName } from '../dist/treeFilter.js';
 
 const CLI_ENTRY = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
@@ -334,4 +335,26 @@ test('dev starts under an allow-list .gitignore and in an empty repository (IR-2
   repo(empty);
   assert.equal(ignoredRootProblem(empty), null);
   assert.equal(ignoredRootProblem(tempDir(t, 'plain')), null);
+});
+
+test('dev names every TLS key it would serve, at any depth, and none that git ignores', (t) => {
+  const files = {
+    'mac.tail1.ts.net.key': SECRET,
+    'packages/app/mac.tail1.ts.net.key': SECRET,
+    'private/mac.tail1.ts.net.key': SECRET,
+    'src/a.ts': 'a',
+  };
+  const both = ['mac.tail1.ts.net.key', 'packages/app/mac.tail1.ts.net.key'];
+  const root = tempDir(t, 'keys');
+  repo(root);
+  put(root, { ...files, '.gitignore': 'private/\n' });
+  assert.deepEqual(leftoverTlsKeys(root), both);
+
+  const plain = tempDir(t, 'keys-plain');
+  put(plain, files);
+  assert.deepEqual(leftoverTlsKeys(plain), [...both, 'private/mac.tail1.ts.net.key']);
+
+  // The start itself says so; the bad port ends it before it serves.
+  const run = spawnSync(process.execPath, [CLI_ENTRY, 'dev', root, '--port', 'none'], { encoding: 'utf8' });
+  for (const key of both) assert.ok(run.stderr.includes(`${join(root, key)} looks like a TLS key`), run.stderr);
 });

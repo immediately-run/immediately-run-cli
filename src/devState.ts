@@ -11,12 +11,12 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readdirSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 
 import { ensurePrivateDir } from './privateDir.js';
-import { isInside } from './treeFilter.js';
+import { createTreeFilter, isInside } from './treeFilter.js';
 
 /** The real path of something that may not exist yet: its nearest existing
  *  ancestor is resolved, and the rest is appended. */
@@ -54,6 +54,10 @@ export const ensureProjectDir = (root: string): string => {
   return ensurePrivateDir(join(ensureDevDir(root), id));
 };
 
-/** TLS keys an earlier version of `dev` made in the project's top folder. */
-export const leftoverTlsKeys = (root: string): string[] =>
-  readdirSync(root).filter((name) => name.toLowerCase().endsWith('.ts.net.key'));
+/** TLS keys an earlier version of `dev` left where this one would serve them, relative
+ *  to the root. At any depth: `dev packages/app` made its key in that folder. */
+export const leftoverTlsKeys = (root: string): string[] => {
+  // Nothing is asked for yet, so a git that fails here is not reported here.
+  const served = createTreeFilter(root, () => {}).list(Infinity) ?? [];
+  return served.map((file) => file.path.slice(1)).filter((path) => path.toLowerCase().endsWith('.ts.net.key'));
+};
