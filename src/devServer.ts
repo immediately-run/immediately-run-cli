@@ -325,7 +325,15 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
 
   const origins = admittedOrigins(opts.origin);
   const handler: http.RequestListener = (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    // A request target the URL parser refuses (`//`, for one) is a 400, never a throw: any
+    // page can send one, and nothing above this catches it.
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    } catch {
+      sendJson(res, 400, { error: 'malformed request target' });
+      return;
+    }
     const requestOrigin = req.headers.origin;
 
     // LD-1: pin the Host to the bound name on the accepting port BEFORE anything

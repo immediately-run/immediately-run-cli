@@ -146,6 +146,15 @@ test('disallowed Origin → 403 even with a valid token', async () => {
   assert.equal(res.status, 403);
 });
 
+test('a request target no URL parser takes is a 400, and the server goes on', async () => {
+  // Any web page can send this one: it comes before the Host, Origin and token checks.
+  for (const target of ['//', 'http://[']) {
+    const res = await rawGet(target, { Host: 'attacker.example', Origin: 'https://evil.example' });
+    assert.equal(res.status, 400, target);
+  }
+  assert.equal((await authed('/health')).status, 200);
+});
+
 test('LD-1: a rebound Host is rejected even with a valid token', async () => {
   // DNS-rebinding: the socket is 127.0.0.1 but the browser sends the attacker's
   // own (rebound) hostname. The token is presented, yet the request is refused.

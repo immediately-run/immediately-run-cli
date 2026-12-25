@@ -65,10 +65,10 @@ const isInsideRepo = (realRoot: string): boolean => {
   }
 };
 
-/** Inherited variables that would make git read another repository, or read a
- *  path as a pattern. Every other one stays: `GIT_CONFIG_GLOBAL`, for example, can
- *  name the excludes file that hides a `.env`. */
-const REDIRECTING_ENV = [
+/** Inherited variables that would make git read another repository, read a path in
+ *  another way, or refuse one. Every other one stays: `GIT_CONFIG_GLOBAL`, for example,
+ *  can name the excludes file that hides a `.env`. */
+const MISLEADING_ENV = [
   'GIT_DIR',
   'GIT_WORK_TREE',
   'GIT_COMMON_DIR',
@@ -77,11 +77,14 @@ const REDIRECTING_ENV = [
   'GIT_GLOB_PATHSPECS',
   'GIT_NOGLOB_PATHSPECS',
   'GIT_ICASE_PATHSPECS',
+  'GIT_LITERAL_PATHSPECS',
 ];
 
 const filterEnv = (): NodeJS.ProcessEnv => {
   const env = { ...process.env };
-  for (const name of REDIRECTING_ENV) delete env[name];
+  for (const name of MISLEADING_ENV) delete env[name];
+  // `GIT_TRACE` and its like write to stderr, which `saysNotIgnored` must find empty.
+  for (const name of Object.keys(env)) if (name.startsWith('GIT_TRACE')) delete env[name];
   return env;
 };
 
@@ -104,6 +107,12 @@ const LS_FILES = ['ls-files', '-co', '--exclude-standard', '-z'];
 const exitStatus = (e: unknown): number | null =>
   (e as { status?: number | null } | null)?.status ?? null;
 
+/** Whether a failed `check-ignore` is git's answer "not ignored". That is exit 1, but so
+ *  is a `git` that cannot start, as on a Mac without its developer tools. Such a one says
+ *  why. So does a git that could not read a `.gitignore`. */
+const saysNotIgnored = (e: unknown): boolean =>
+  exitStatus(e) === 1 && String((e as { stderr?: string | Buffer }).stderr ?? '').trim() === '';
+
 /** What a failed git run said, on one line, safe to print to a terminal. */
 const failureText = (e: unknown): string => {
   const { stderr, message } = e as { stderr?: string | Buffer; message?: string };
@@ -117,7 +126,15 @@ const failureText = (e: unknown): string => {
 const MAX_LOGGED_ERRORS = 50;
 
 const walk = (root: string, dir: string, out: string[]): string[] => {
-  for (const entry of readdirSync(path.join(root, dir), { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = readdirSync(path.join(root, dir), { withFileTypes: true });
+  } catch (e) {
+    // A folder this user may not read has nothing to serve, nor has one that just went away.
+    if (dir !== '') return out;
+    throw e;
+  }
+  for (const entry of entries) {
     const rel = dir ? `${dir}/${entry.name}` : entry.name;
     if (isHiddenByName(rel)) continue;
     if (entry.isDirectory()) walk(root, rel, out);
@@ -135,6 +152,9 @@ export const isInside = (realRoot: string, file: string): boolean => {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 };
 
+/** A key two spellings of one name share on a disk that takes them for the same. */
+const foldName = (rel: string): string => rel.normalize('NFC').toLowerCase();
+
 /** The path with every link followed, spelled as the disk spells it; null when
  *  it names nothing. The plain `realpathSync` keeps the letter case it was given. */
 const realPathOf = (file: string): string | null => {
@@ -151,7 +171,10 @@ export const createTreeFilter = (
 ): TreeFilter => {
   // The served folder may itself be reached through a link.
   const realRoot = realpathSync.native(root);
-  const inRepo = isInsideRepo(realRoot);
+  // A `git init` during the session counts at once. A `.git` that goes away does not:
+  // git then fails, and nothing is shown until `dev` is started again.
+  let seenRepo = false;
+  const inRepo = (): boolean => (seenRepo ||= isInsideRepo(realRoot));
 
   const logged = new Set<string>();
   const logOnce = (text: string): void => {
@@ -162,19 +185,21 @@ export const createTreeFilter = (
 
   const judge = (rel: string): PathVerdict => {
     if (isHiddenByName(rel)) return 'hidden';
-    if (!inRepo) return 'visible';
+    if (!inRepo()) return 'visible';
     try {
       runGit(realRoot, ['check-ignore', '-q', '--', asName(rel)]);
       return 'hidden'; // exit 0
     } catch (e) {
-      if (exitStatus(e) === 1) return 'visible';
+      if (saysNotIgnored(e)) return 'visible';
       logOnce(failureText(e));
       return 'unknown';
     }
   };
 
   return {
-    inRepo,
+    get inRepo() {
+      return inRepo();
+    },
 
     resolve: (rel) => {
       const asked = judge(rel);
@@ -191,7 +216,7 @@ export const createTreeFilter = (
 
     list: (cap) => {
       let names: Set<string>;
-      if (inRepo) {
+      if (inRepo()) {
         // `git ls-files -co` lists tracked and untracked files, so uncommitted
         // work is in it, which is the whole point of `dev`.
         try {
@@ -204,11 +229,30 @@ export const createTreeFilter = (
         names = new Set(walk(realRoot, '', []));
       }
       const files: TreeFile[] = [];
-      const realDirs = new Map<string, string | null>();
-      const realDirOf = (dir: string): string | null => {
-        let real = realDirs.get(dir);
-        if (real === undefined) realDirs.set(dir, (real = realPathOf(dir)));
-        return real;
+      // Names are not compared as they are spelled: git can list `Src/a.ts` where the disk
+      // says `src`, after a rename that changed only the case, and accents can differ too.
+      const linked = new Map<string, boolean>();
+      /** Whether `rel` is a link or lies behind one. */
+      const usesLink = (rel: string): boolean => {
+        if (rel === '.') return false;
+        let uses = linked.get(rel);
+        if (uses === undefined) {
+          uses = usesLink(path.posix.dirname(rel)) || lstatSync(path.join(realRoot, rel)).isSymbolicLink();
+          linked.set(rel, uses);
+        }
+        return uses;
+      };
+      let folded: Map<string, string> | undefined;
+      /** Whether git lists the file at `rel`, which is spelled as the disk spells it. */
+      const isListed = (rel: string): boolean => {
+        if (names.has(rel)) return true;
+        folded ??= new Map([...names].map((name) => [foldName(name), name]));
+        const other = folded.get(foldName(rel));
+        return (
+          other !== undefined &&
+          !usesLink(other) &&
+          realPathOf(path.join(realRoot, other)) === path.join(realRoot, rel)
+        );
       };
       for (const rel of names) {
         if (isHiddenByName(rel)) continue;
@@ -221,9 +265,9 @@ export const createTreeFilter = (
             const target = realPathOf(file);
             if (target === null || !isInside(realRoot, target)) continue;
             const targetRel = toRel(realRoot, target);
-            if (!names.has(targetRel) || isHiddenByName(targetRel)) continue;
+            if (!isListed(targetRel) || isHiddenByName(targetRel)) continue;
             st = statSync(target);
-          } else if (realDirOf(path.dirname(file)) !== path.dirname(file)) {
+          } else if (usesLink(path.posix.dirname(rel))) {
             // A tracked file whose folder has since become a link.
             continue;
           }
@@ -239,7 +283,7 @@ export const createTreeFilter = (
 
     announceable: (rels) => {
       const named = rels.filter((rel) => !isHiddenByName(rel));
-      if (!inRepo || named.length === 0) return named;
+      if (!inRepo() || named.length === 0) return named;
       let ignored: Set<string>;
       try {
         // One git run for the whole batch, however many events it holds (LD2-4).

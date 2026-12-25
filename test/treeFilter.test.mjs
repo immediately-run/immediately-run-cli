@@ -3,15 +3,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import {
+import fs, {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +41,17 @@ const put = (root, files) => {
 };
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' });
 const repo = (dir) => git(dir, 'init', '-q');
+/** Sets environment variables for one test. */
+const setEnv = (t, values) => {
+  for (const [name, value] of Object.entries(values)) {
+    const before = process.env[name];
+    t.after(() => {
+      if (before === undefined) delete process.env[name];
+      else process.env[name] = before;
+    });
+    process.env[name] = value;
+  }
+};
 
 /** A project with every kind of hidden file and a link to each. */
 const linkedProject = (t, { withGit = true } = {}) => {
@@ -214,6 +229,157 @@ test('a missing git binary means 503, not an unfiltered tree', async (t) => {
   process.env.PATH = tempDir(t, 'nopath');
   assert.equal((await dev.blob('/.env')).status, 503);
   assert.equal((await dev.tree()).status, 503);
+});
+
+test('a git that cannot start is 503 too, though it exits with 1', async (t) => {
+  const root = linkedProject(t);
+  const logs = [];
+  const dev = await serve(t, root, logs);
+  const bin = tempDir(t, 'xcrun');
+  // What /usr/bin/git does on a Mac without its developer tools.
+  put(bin, { git: '#!/bin/sh\necho "xcrun: error: invalid active developer path" >&2\nexit 1\n' });
+  chmodSync(join(bin, 'git'), 0o755);
+  setEnv(t, { PATH: `${bin}:${process.env.PATH}` });
+  for (const path of ['/.env', '/to-env', '/src/App.tsx']) {
+    const { status, body } = await dev.blob(path);
+    assert.equal(status, 503, path);
+    assert.ok(!body.includes('hunter2'));
+  }
+  assert.equal((await dev.tree()).status, 503);
+  assert.equal(logs.filter((line) => line.includes('invalid active developer path')).length, 1);
+});
+
+test('a .gitignore git does not read is 503, not an unfiltered file', async (t) => {
+  const root = tempDir(t, 'linked-ignore');
+  repo(root);
+  put(root, { 'shared/ignore': '.env\n', '.env': SECRET });
+  symlinkSync('shared/ignore', join(root, '.gitignore')); // git refuses to follow it, and says so
+  assert.equal((await (await serve(t, root)).blob('/.env')).status, 503);
+});
+
+test('no inherited variable changes what git answers', async (t) => {
+  const root = tempDir(t, 'env-all');
+  repo(root);
+  put(root, { '.gitignore': '.env\n', '.env': SECRET, 'a.ts': 'a' });
+  const elsewhere = tempDir(t, 'env-elsewhere');
+  const dev = await serve(t, root);
+  const values = {
+    GIT_DIR: elsewhere,
+    GIT_WORK_TREE: elsewhere,
+    GIT_COMMON_DIR: elsewhere,
+    GIT_LITERAL_PATHSPECS: '1',
+    GIT_GLOB_PATHSPECS: '1',
+    GIT_NOGLOB_PATHSPECS: '1',
+    GIT_ICASE_PATHSPECS: '1',
+    GIT_TRACE: '1',
+    GIT_TRACE_SETUP: '1',
+  };
+  for (const [name, value] of Object.entries(values)) {
+    await t.test(name, async (t) => {
+      setEnv(t, { [name]: value });
+      assert.equal((await dev.blob('/.env')).status, 404);
+      assert.equal((await dev.blob('/a.ts')).status, 200);
+      assert.deepEqual((await dev.tree()).paths, ['/.gitignore', '/a.ts']);
+    });
+  }
+});
+
+test('a git init during the session counts, and a .git that goes away does not', async (t) => {
+  const root = tempDir(t, 'late-init');
+  put(root, { '.gitignore': '.env\n', '.env': SECRET, 'a.ts': 'a' });
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/.env')).status, 200, 'without git nothing is ignored');
+  repo(root);
+  assert.equal((await dev.blob('/.env')).status, 404);
+  assert.deepEqual((await dev.tree()).paths, ['/.gitignore', '/a.ts']);
+  renameSync(join(root, '.git'), join(tempDir(t, 'moved'), 'git'));
+  assert.equal((await dev.blob('/.env')).status, 503);
+  assert.equal((await dev.tree()).status, 503);
+});
+
+/** Runs `body` while the given `node:fs` functions are replaced, in the CLI too. */
+const withFs = async (replaced, body) => {
+  const before = Object.fromEntries(Object.keys(replaced).map((name) => [name, fs[name]]));
+  Object.assign(fs, replaced);
+  syncBuiltinESMExports();
+  try {
+    return await body();
+  } finally {
+    Object.assign(fs, before);
+    syncBuiltinESMExports();
+  }
+};
+
+test('without git, a folder that cannot be read is left out, and dev starts', async (t) => {
+  const root = tempDir(t, 'unreadable');
+  put(root, { 'a.ts': 'a', 'data/db': 'x', 'mac.ts.net.key': SECRET });
+  const dev = await serve(t, root);
+  const { readdirSync } = fs;
+  // Not `chmod`: root, which some containers run as, reads the folder all the same.
+  const deny = (dir, ...rest) => {
+    if (dir === join(root, 'data')) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return readdirSync(dir, ...rest);
+  };
+  await withFs({ readdirSync: deny }, async () => {
+    assert.deepEqual(leftoverTlsKeys(root), ['mac.ts.net.key']);
+    assert.deepEqual((await dev.tree()).paths, ['/a.ts', '/mac.ts.net.key']);
+  });
+});
+
+test('a search for keys that fails does not stop dev', async (t) => {
+  const root = tempDir(t, 'no-search');
+  const fail = () => {
+    throw new Error('EIO');
+  };
+  assert.deepEqual(await withFs({ readdirSync: fail }, () => leftoverTlsKeys(root)), []);
+});
+
+/** A disk under `root` that takes two spellings of a name for one file, as a Mac's does.
+ *  Only what the filter asks of it is played. */
+const ignoringLetterCase = (root) => {
+  const { lstatSync, statSync, realpathSync } = fs;
+  const { native } = realpathSync;
+  const spelled = (file) => {
+    if (!String(file).startsWith(`${root}/`)) return file;
+    let dir = root;
+    for (const part of file.slice(root.length + 1).split('/')) {
+      const names = existsSync(dir) ? readdirSync(dir) : [];
+      dir = join(dir, names.find((name) => name.toLowerCase() === part.toLowerCase()) ?? part);
+    }
+    return dir;
+  };
+  return {
+    lstatSync: (file) => lstatSync(spelled(file)),
+    statSync: (file) => statSync(spelled(file)),
+    realpathSync: Object.assign((file) => realpathSync(file), { native: (file) => native(spelled(file)) }),
+  };
+};
+
+test('a folder renamed only in its letter case stays listed, with the links to it', async (t) => {
+  const root = tempDir(t, 'recase');
+  repo(root);
+  put(root, { 'Src/deep/a.ts': 'a', '.gitignore': 'b.ts\n' });
+  git(root, 'config', 'core.ignorecase', 'true');
+  git(root, 'add', '.');
+  renameSync(join(root, 'Src'), join(root, 'src'));
+  put(root, { 'src/deep/b.ts': SECRET });
+  symlinkSync('src/deep/a.ts', join(root, 'to-a'));
+  symlinkSync('src/deep/b.ts', join(root, 'to-b'));
+  const paths = await withFs(ignoringLetterCase(root), () =>
+    createTreeFilter(root).list(100).map((f) => f.path),
+  );
+  assert.deepEqual(paths, ['/.gitignore', '/Src/deep/a.ts', '/to-a']);
+});
+
+test('a link that differs from a hidden file only in letter case is not listed', async (t) => {
+  const root = tempDir(t, 'case-link');
+  repo(root);
+  put(root, { '.gitignore': '.env\n', '.env': SECRET });
+  if (existsSync(join(root, '.ENV'))) return t.skip('this disk ignores letter case');
+  symlinkSync('.env', join(root, '.ENV'));
+  const dev = await serve(t, root);
+  assert.deepEqual((await dev.tree()).paths, ['/.gitignore']);
+  assert.equal((await dev.blob('/.ENV')).status, 404);
 });
 
 test('the filter does not follow an inherited GIT_DIR, and keeps a global excludes file', async (t) => {

@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 
 import { ensurePrivateDir } from './privateDir.js';
-import { createTreeFilter, isInside } from './treeFilter.js';
+import { createTreeFilter, isInside, type TreeFile } from './treeFilter.js';
 
 /** The real path of something that may not exist yet: its nearest existing
  *  ancestor is resolved, and the rest is appended. */
@@ -57,7 +57,12 @@ export const ensureProjectDir = (root: string): string => {
 /** TLS keys an earlier version of `dev` left where this one would serve them, relative
  *  to the root. At any depth: `dev packages/app` made its key in that folder. */
 export const leftoverTlsKeys = (root: string): string[] => {
+  let served: TreeFile[];
+  try {
+    served = createTreeFilter(root, () => {}).list(Infinity) ?? [];
+  } catch {
+    served = []; // a search that fails must not stop `dev`
+  }
   // Nothing is asked for yet, so a git that fails here is not reported here.
-  const served = createTreeFilter(root, () => {}).list(Infinity) ?? [];
   return served.map((file) => file.path.slice(1)).filter((path) => path.toLowerCase().endsWith('.ts.net.key'));
 };
