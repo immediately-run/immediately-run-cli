@@ -21,7 +21,8 @@ grove's `content/_layouts/hero.mdx` copied verbatim at two commits of
 `immediately-run/grove` (R3-1349):
 
 - `33391ef`: the shipped starter whose unquoted `description:` holds `nav: top` and
-  `cover: lands` mid-line. That is a YAML error, so the host dropped its metadata row.
+  `cover: lands` mid-line. That is a YAML error, so its metadata row holds only the marker
+  that says the block was rejected (R3-1352, IR-158).
 - `e017647`: the same file with the `description:` quoted. It parses to
   `layoutRole: root`, `nav: top`.
 

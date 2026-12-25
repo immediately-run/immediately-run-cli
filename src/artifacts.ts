@@ -28,8 +28,10 @@ import {
   type MdxMetadataFileEntry,
   type MdxMetadataSidecar,
 } from '@immediately-run/platform-constants';
+import { rejectedRow } from '@immediately-run/mdx-plugins/frontmatter';
 import {
   computeToolchainHash,
+  FrontmatterParseError,
   isTransformable,
   parseFrontmatter,
   PRESET_NAME,
@@ -340,6 +342,9 @@ export type { MdxMetadataFileEntry, MdxMetadataSidecar };
 export interface MdxMetadataEmission {
   sidecar: MdxMetadataSidecar;
   count: number;
+  /** Pages with an entry that says their frontmatter was rejected; `count` includes them. */
+  rejected: { path: string; reason: string }[];
+  /** Pages with no entry. */
   skipped: { path: string; reason: string }[];
 }
 
@@ -356,12 +361,17 @@ export interface MdxMetadataEmission {
  *  - Uses the SAME `parseFrontmatter` the runtime's `extractMetadata` uses.
  *  - Replicates the empty-frontmatter DROP (`extractMetadata` stores nothing when the
  *    parsed frontmatter has zero keys): no entry for absent/empty (`---\n---`) frontmatter.
- *  - A file whose frontmatter fails to parse is omitted with a warning (as the runtime's
- *    try/catch drops it), never failing the build — this is a third independently-failing
+ *  - A page whose frontmatter the parser rejects gets the row the runtime's
+ *    `deriveFrontmatter` gives it: one that says so (IR-158). Left out, it would read as a
+ *    page with no frontmatter, and Grove would run a `render: safe` wiki's pages as code.
+ *    The sandbox compares the two rows as JSON and distrusts the whole cache if they differ,
+ *    so build this one the same way: `rejectedRow` of the transpiler's own error.
+ *  - A page's frontmatter never fails the build — this is a third independently-failing
  *    cache-zip step, opt-out via `--no-mdx-metadata`.
  */
 export const emitMdxMetadata = (repo: string, entries: ManifestEntry[]): MdxMetadataEmission => {
   const files: Record<string, MdxMetadataFileEntry> = {};
+  const rejected: { path: string; reason: string }[] = [];
   const skipped: { path: string; reason: string }[] = [];
 
   for (const entry of entries) {
@@ -376,9 +386,14 @@ export const emitMdxMetadata = (repo: string, entries: ManifestEntry[]): MdxMeta
       frontmatter = parseFrontmatter(code).data;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      console.warn(`Warning: mdx-metadata omitted for ${rel} (frontmatter parse failed: ${reason})`);
-      skipped.push({ path: rel, reason });
-      continue;
+      if (!(err instanceof FrontmatterParseError)) {
+        console.warn(`Warning: mdx-metadata omitted for ${rel} (frontmatter parse failed: ${reason})`);
+        skipped.push({ path: rel, reason });
+        continue;
+      }
+      console.warn(`Warning: mdx-metadata marks ${rel} as rejected (frontmatter parse failed: ${reason})`);
+      rejected.push({ path: rel, reason });
+      frontmatter = rejectedRow(err);
     }
     // Empty-frontmatter drop — replicate extractMetadata exactly.
     if (Object.keys(frontmatter).length === 0) continue;
@@ -386,12 +401,12 @@ export const emitMdxMetadata = (repo: string, entries: ManifestEntry[]): MdxMeta
     // The envelope contract (R3-275): values must survive JSON unchanged. A value
     // that does not — a `Date`, a non-finite number — would be written as something
     // ELSE (a string, `null`) and the cached boot would then see a different value
-    // than the live scan, silently. Omit-with-warning instead, the same treatment a
-    // parse failure gets, so the sidecar is never a lie about what it carries.
+    // than the live scan, silently. Omit-with-warning instead, so the sidecar is never
+    // a lie about what it carries.
     //
     // Unreachable with today's parser: since transpiler 0.10.0 (R3-1348/R3-1349)
     // `parseFrontmatter` delegates to `@immediately-run/mdx-plugins/frontmatter`, which
-    // already rejects (kind `not-json`, thrown into the catch above) every value JSON
+    // already rejects (kind `not-json`, marked by the catch above) every value JSON
     // cannot carry: a timestamp, a Set, a binary, a non-finite number. This guard is the
     // second line, for the canon dropping or weakening that check of its own.
     if (!isJsonSerializable(frontmatter)) {
@@ -406,7 +421,7 @@ export const emitMdxMetadata = (repo: string, entries: ManifestEntry[]): MdxMeta
 
   const sidecar: MdxMetadataSidecar = { schemaVersion: 1, files };
   assertEmittedSidecar(sidecar);
-  return { sidecar, count: Object.keys(files).length, skipped };
+  return { sidecar, count: Object.keys(files).length, rejected, skipped };
 };
 
 /**
