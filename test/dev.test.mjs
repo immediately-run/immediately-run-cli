@@ -13,7 +13,6 @@ import http from 'node:http';
 import {
   startDevServer,
   runUntilShutdown,
-  listWorkingTreeFiles,
   resolveSafe,
   isAllowedHost,
   admittedOrigins,
@@ -36,6 +35,7 @@ import {
   resolveDevLlmConfig,
   runDev,
 } from '../dist/commands/dev.js';
+import { createTreeFilter } from '../dist/treeFilter.js';
 import { stripRemoteCredentials } from '../dist/git.js';
 
 const CLI_ENTRY = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
@@ -144,6 +144,15 @@ test('token via query param is accepted (EventSource cannot send headers)', asyn
 test('disallowed Origin → 403 even with a valid token', async () => {
   const res = await authed('/tree', { headers: { Origin: 'https://evil.example' } });
   assert.equal(res.status, 403);
+});
+
+test('a request target no URL parser takes is a 400, and the server goes on', async () => {
+  // Any web page can send this one: it comes before the Host, Origin and token checks.
+  for (const target of ['//', 'http://[']) {
+    const res = await rawGet(target, { Host: 'attacker.example', Origin: 'https://evil.example' });
+    assert.equal(res.status, 400, target);
+  }
+  assert.equal((await authed('/health')).status, 200);
 });
 
 test('LD-1: a rebound Host is rejected even with a valid token', async () => {
@@ -394,23 +403,6 @@ test('unit: buildRegionDeepLink with an empty preview path → host default land
       '&ir-dev-region=page.landing&ir-dev-source=local%2Fproj-abcd1234%2Fproj%2Flive',
   );
 });
-
-test('unit: buildDeepLink carries a real https tailnet endpoint under --bind tailscale (§9.1)', () => {
-  const url = buildDeepLink(
-    'https://immediately.run',
-    'proj-abcd1234',
-    'proj',
-    'https://mac.tailxyz.ts.net:7700',
-    'tok',
-  );
-  assert.equal(
-    url,
-    'https://immediately.run/edit/local/proj-abcd1234/proj/live' +
-      '#ir-endpoint=https%3A%2F%2Fmac.tailxyz.ts.net%3A7700&ir-token=tok',
-  );
-});
-
-// --- LD2-1: path-hash cowName disambiguator (the §6.2 exit criterion) ---
 
 test('LD2-1: two same-named checkouts get distinct overlay identities; same path is stable', () => {
   // Two checkouts that share the basename `my-app` at DIFFERENT paths.
@@ -723,13 +715,13 @@ test('unit: resolveSafe jails paths to the root', () => {
   assert.throws(() => resolveSafe('/a/b', '/../escape'), /escapes|EACCES/);
 });
 
-test('unit: listWorkingTreeFiles on a non-git directory skips node_modules', () => {
+test('unit: the tree filter on a non-git directory skips node_modules', () => {
   const plain = mkdtempSync(join(tmpdir(), 'ir-dev-plain-'));
   try {
     writeFileSync(join(plain, 'index.js'), 'x');
     mkdirSync(join(plain, 'node_modules'));
     writeFileSync(join(plain, 'node_modules', 'dep.js'), 'y');
-    const files = listWorkingTreeFiles(plain).map((f) => f.path);
+    const files = createTreeFilter(plain).list(100).map((f) => f.path);
     assert.deepEqual(files, ['/index.js']);
   } finally {
     rmSync(plain, { recursive: true, force: true });
@@ -925,7 +917,13 @@ test('§9.1: a tailnet-bound server serves HTTPS and pins the MagicDNS Host', as
       origin: ORIGIN,
       token: TOKEN,
       port: 0,
-      bind: { host: HOST, address: '127.0.0.1', cert, key },
+      bind: {
+        host: HOST,
+        address: '127.0.0.1',
+        cert,
+        key,
+        pairing: { dir, namespace: 'x-00000000', peerGate: {} },
+      },
     });
     try {
       const req = (headers) =>

@@ -25,7 +25,8 @@ import { realpathSync } from 'node:fs';
 
 import { admittedOrigins } from '../devServer.js';
 import { LOOPBACK_HOSTS, listenTracked } from '../localServer.js';
-import { connectionLookup, type ConnectionScope } from './connections.js';
+import { connectionLookup } from './connections.js';
+import type { ConnectionScope } from '../pairingCode.js';
 import {
   MAX_COMMIT_BODY_BYTES,
   applyCommit,
