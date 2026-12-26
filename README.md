@@ -67,6 +67,15 @@ a dynamic import with a computed specifier), or when the app mounts a library
 through `resolveFromRegistry` or a git dependency. Pass `--no-prune-packages`
 to ship every package whole.
 
+#### The platform's packages are npm's own bytes
+
+The host has hashes for the packages the platform loads beside the SDK: `react`, `react-dom`,
+`scheduler`, `react-error-boundary`, `react-refresh` and `core-js`. The sandbox accepts only npm's
+own files for those, so when a package is at the platform's version the zip carries it that way,
+taken from npm's tarball, and leaves out the dependency CDN's form. A tarball that cannot be
+downloaded, or does not match npm's hash, is left out with a warning and the runtime fetches the
+package. An app that asks for another version of one of them gets it from the CDN as before.
+
 ### Hosting & discovery
 
 immediately.run looks for a repo's cache zip on the repo's own **GitHub Pages**

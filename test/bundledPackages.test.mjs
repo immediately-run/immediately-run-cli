@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encode as encodeMsgPack, decode as decodeMsgPack } from '@msgpack/msgpack';
-import { PLATFORM_CORE_JS_VERSION } from '@immediately-run/transpiler';
+import { PLATFORM_CORE_JS_VERSION, PLATFORM_PACKAGES } from '@immediately-run/transpiler';
 
 import {
   LOCKSET_CDN_VERSION,
@@ -26,8 +26,8 @@ import { buildCacheZip } from '../dist/commands/cacheZip.js';
 const RESOLVED = [
   { n: 'react', v: '18.3.1', d: 0 },
   { n: 'core-js', v: PLATFORM_CORE_JS_VERSION, d: 0 },
-  { n: 'react-error-boundary', v: '6.1.0', d: 0 },
-  { n: 'react-refresh', v: '0.11.0', d: 0 },
+  { n: 'react-error-boundary', v: PLATFORM_PACKAGES['react-error-boundary'].version, d: 0 },
+  { n: 'react-refresh', v: PLATFORM_PACKAGES['react-refresh'].version, d: 0 },
   { n: '@scope/pkg', v: '1.0.0', d: 1 }, // scoped name: exercises the `/` escape
 ];
 // A distinct fake `ICDNModule` per package, keyed by the CDN key, so we can assert
@@ -154,6 +154,8 @@ const makeRepo = () => {
   return root;
 };
 
+// npm's own bytes of the platform's packages have their own test (platformPackages.test.mjs).
+const withoutPlatformCopies = async () => ({ copies: [], failures: [] });
 const zipOpts = (root, extra = {}) => ({
   repoPath: root,
   owner: 'o',
@@ -162,6 +164,7 @@ const zipOpts = (root, extra = {}) => ({
   defaultBranch: 'main',
   out: join(root, 'out.zip'),
   cdnRoot,
+  platformCopies: withoutPlatformCopies,
   artifacts: false, // keep the test focused on packages
   ...extra,
 });
