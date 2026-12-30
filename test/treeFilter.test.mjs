@@ -101,6 +101,7 @@ const serve = async (t, root, logs = []) => {
     });
   return {
     logs,
+    get,
     blob: async (path) => {
       const res = await get(`/blob?path=${encodeURIComponent(path)}`);
       return { status: res.status, body: await res.text() };
@@ -254,7 +255,44 @@ test('a .gitignore git does not read is 503, not an unfiltered file', async (t) 
   repo(root);
   put(root, { 'shared/ignore': '.env\n', '.env': SECRET });
   symlinkSync('shared/ignore', join(root, '.gitignore')); // git refuses to follow it, and says so
-  assert.equal((await (await serve(t, root)).blob('/.env')).status, 503);
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/.env')).status, 503);
+  assert.deepEqual(await dev.tree(), { status: 503, paths: [] });
+  // The probe can match an ignore rule and still warn on stderr with exit 0.
+  put(root, { '.git/info/exclude': '.gitignore\n' });
+  assert.deepEqual(await dev.tree(), { status: 503, paths: [] });
+});
+
+test('a broken fsmonitor hook does not affect what dev serves', async (t) => {
+  const root = tempDir(t, 'fsmonitor');
+  repo(root);
+  put(root, { '.gitignore': '*\n!a.ts\n', '.env': SECRET, 'a.ts': 'a' });
+  const dev = await serve(t, root);
+  const expected = { status: 200, paths: ['/a.ts'] };
+  assert.deepEqual(await dev.tree(), expected);
+  git(root, 'config', 'core.fsmonitor', join(root, 'missing-hook'));
+  assert.deepEqual(await dev.blob('/a.ts'), { status: 200, body: 'a' });
+  assert.equal((await dev.blob('/.env')).status, 404);
+  assert.deepEqual(await dev.tree(), expected);
+  assert.deepEqual(dev.logs, []);
+});
+
+test('git Trace2 targets in global config do not affect what dev serves', async (t) => {
+  const root = tempDir(t, 'trace2');
+  repo(root);
+  put(root, { '.gitignore': '*\n!a.ts\n', '.env': SECRET, 'a.ts': 'a' });
+  const home = tempDir(t, 'trace2-global');
+  setEnv(t, { GIT_CONFIG_GLOBAL: join(home, 'config') });
+  const dev = await serve(t, root);
+  for (const target of ['normalTarget', 'perfTarget', 'eventTarget']) {
+    await t.test(target, async () => {
+      put(home, { config: `[trace2]\n${target} = 2\n` });
+      assert.equal((await dev.blob('/a.ts')).status, 200);
+      assert.equal((await dev.blob('/.env')).status, 404);
+      assert.deepEqual(await dev.tree(), { status: 200, paths: ['/a.ts'] });
+    });
+  }
+  assert.deepEqual(dev.logs, []);
 });
 
 test('no inherited variable changes what git answers', async (t) => {
@@ -310,6 +348,44 @@ const withFs = async (replaced, body) => {
   }
 };
 
+test('watch errors are logged once each, and a later change reaches the open stream', async (t) => {
+  const root = tempDir(t, 'watch-error');
+  put(root, { 'a.ts': 'a' });
+  const dev = await serve(t, root);
+  const { watch } = fs;
+  let watcher;
+  await withFs({ watch: (...args) => (watcher = watch(...args)) }, async () => {
+    const res = await dev.get('/watch');
+    assert.equal(res.status, 200);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      const disappeared = new Error('ENOENT: directory disappeared');
+      watcher.emit('error', disappeared);
+      watcher.emit('error', disappeared);
+      watcher.emit('error', new Error('EACCES: directory unreadable'));
+      assert.equal(dev.logs.filter((line) => line.includes('ENOENT')).length, 1);
+      assert.equal(dev.logs.filter((line) => line.includes('EACCES')).length, 1);
+
+      put(root, { 'a.ts': 'changed after the errors' });
+      const change = async () => {
+        let body = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) return null;
+          body += value;
+          const event = body.match(/data: (.*)\n\n/);
+          if (event) return JSON.parse(event[1]);
+        }
+      };
+      const timeout = AbortSignal.timeout(5000);
+      timeout.addEventListener('abort', () => void reader.cancel(), { once: true });
+      assert.equal((await change())?.path, '/a.ts');
+    } finally {
+      await reader.cancel();
+    }
+  });
+});
+
 test('without git, a folder that cannot be read is left out, and dev starts', async (t) => {
   const root = tempDir(t, 'unreadable');
   put(root, { 'a.ts': 'a', 'data/db': 'x', 'mac.ts.net.key': SECRET });
@@ -331,7 +407,17 @@ test('a search for keys that fails does not stop dev', async (t) => {
   const fail = () => {
     throw new Error('EIO');
   };
-  assert.deepEqual(await withFs({ readdirSync: fail }, () => leftoverTlsKeys(root)), []);
+  assert.equal(await withFs({ readdirSync: fail }, () => leftoverTlsKeys(root)), null);
+});
+
+test('dev warns once when git cannot search for leftover TLS keys', (t) => {
+  const root = tempDir(t, 'failed-key-search');
+  repo(root);
+  put(root, { '.git/config': 'not a config [' });
+  // A bad port stops the CLI after startup checks without waiting for a signal.
+  const run = spawnSync(process.execPath, [CLI_ENTRY, 'dev', root, '--port', 'none'], { encoding: 'utf8' });
+  assert.match(run.stderr, /Invalid --port/);
+  assert.equal(run.stderr.match(/Could not search for leftover TLS keys/g)?.length, 1);
 });
 
 /** A disk under `root` that takes two spellings of a name for one file, as a Mac's does.

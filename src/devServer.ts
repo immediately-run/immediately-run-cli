@@ -285,6 +285,7 @@ const readJsonBody = async (
 export const startDevServer = async (opts: DevServerOptions): Promise<DevServerHandle> => {
   const root = path.resolve(opts.root);
   const filter = createTreeFilter(root);
+  const loggedWatchErrors = new Set<string>();
   const maxTreeEntries = opts.maxTreeEntries ?? MAX_TREE_ENTRIES;
   const maxBlobBytes = opts.maxBlobBytes ?? MAX_BLOB_BYTES;
 
@@ -708,13 +709,6 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
           return;
         }
         case '/watch': {
-          res.writeHead(200, {
-            'Content-Type': 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Connection: 'keep-alive',
-            ...cors,
-          });
-          res.write('retry: 1000\n\n');
           // LD2-4: coalesce bursts. Buffer events (rel → latest eventType) and
           // flush on a ≥WATCH_COALESCE_MS timer; the cheap VCS-noise filter runs
           // per event (no subprocess), but the gitignore check runs at most ONCE
@@ -742,6 +736,19 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
             pending.set(rel, eventType); // last write per path wins
             if (!timer) timer = setTimeout(flush, WATCH_COALESCE_MS);
           });
+          watcher.on('error', (err: Error) => {
+            const message = err.message.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
+            if (loggedWatchErrors.has(message)) return;
+            loggedWatchErrors.add(message);
+            console.error(`Could not watch a project path: ${message}`);
+          });
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+            ...cors,
+          });
+          res.write('retry: 1000\n\n');
           const heartbeat = setInterval(() => res.write(': hb\n\n'), 30000);
           req.on('close', () => {
             clearInterval(heartbeat);

@@ -16,7 +16,7 @@
  * verdict is `unknown`, and the server answers 503.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 
@@ -83,35 +83,36 @@ const MISLEADING_ENV = [
 const filterEnv = (): NodeJS.ProcessEnv => {
   const env = { ...process.env };
   for (const name of MISLEADING_ENV) delete env[name];
-  // `GIT_TRACE` and its like write to stderr, which `saysNotIgnored` must find empty.
+  // Diagnostics must not be mistaken for an unreadable ignore file.
   for (const name of Object.keys(env)) if (name.startsWith('GIT_TRACE')) delete env[name];
+  // Trace2 can also be enabled in the user's Git config; unset is not enough.
+  env.GIT_TRACE2 = env.GIT_TRACE2_PERF = env.GIT_TRACE2_EVENT = '0';
   return env;
 };
 
-/** Runs git in the served folder. */
+const gitArgs = (realRoot: string, args: readonly string[]): string[] => [
+  '-C', realRoot,
+  // The ignore check does not need a file monitor, whose hook can write to stderr.
+  ...(args[0] === 'check-ignore' ? ['-c', 'core.fsmonitor=false'] : []),
+  ...args,
+];
+
+const gitOptions = (input?: string) => ({
+  encoding: 'utf8' as const,
+  env: filterEnv(),
+  input,
+  stdio: 'pipe' as const,
+  maxBuffer: 256 * 1024 * 1024,
+});
+
 const runGit = (realRoot: string, args: readonly string[], input?: string): string =>
-  execFileSync('git', ['-C', realRoot, ...args], {
-    encoding: 'utf8',
-    env: filterEnv(),
-    input,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    maxBuffer: 256 * 1024 * 1024,
-  });
+  execFileSync('git', gitArgs(realRoot, args), gitOptions(input));
 
 /** A path as `check-ignore` must be given it: the leading `./` keeps a name such as
  *  `:(top)x` a name. (The command refuses `--literal-pathspecs`.) */
 const asName = (rel: string): string => (rel === '' ? '' : `./${rel}`);
 
 const LS_FILES = ['ls-files', '-co', '--exclude-standard', '-z'];
-
-const exitStatus = (e: unknown): number | null =>
-  (e as { status?: number | null } | null)?.status ?? null;
-
-/** Whether a failed `check-ignore` is git's answer "not ignored". That is exit 1, but so
- *  is a `git` that cannot start, as on a Mac without its developer tools. Such a one says
- *  why. So does a git that could not read a `.gitignore`. */
-const saysNotIgnored = (e: unknown): boolean =>
-  exitStatus(e) === 1 && String((e as { stderr?: string | Buffer }).stderr ?? '').trim() === '';
 
 /** What a failed git run said, on one line, safe to print to a terminal. */
 const failureText = (e: unknown): string => {
@@ -183,17 +184,22 @@ export const createTreeFilter = (
     log(`Could not check .gitignore, so nothing was served for this request: ${text}`);
   };
 
+  const checkIgnore = (rel: string, probe = false): PathVerdict => {
+    const args = ['check-ignore', '-q', ...(probe ? ['--no-index'] : []), '--', asName(rel)];
+    const { error, stderr, status, signal } = spawnSync('git', gitArgs(realRoot, args), gitOptions());
+    // Exit 1 alone can mean git could not start, and even exit 0 can warn that
+    // an ignore file could not be read. Inspect stderr on both paths.
+    if (!error && !stderr.trim()) {
+      if (status === 0) return 'hidden';
+      if (status === 1) return 'visible';
+    }
+    logOnce(failureText({ stderr, message: error?.message ?? `git check-ignore exited with ${signal ?? status}` }));
+    return 'unknown';
+  };
+
   const judge = (rel: string): PathVerdict => {
     if (isHiddenByName(rel)) return 'hidden';
-    if (!inRepo()) return 'visible';
-    try {
-      runGit(realRoot, ['check-ignore', '-q', '--', asName(rel)]);
-      return 'hidden'; // exit 0
-    } catch (e) {
-      if (saysNotIgnored(e)) return 'visible';
-      logOnce(failureText(e));
-      return 'unknown';
-    }
+    return inRepo() ? checkIgnore(rel) : 'visible';
   };
 
   return {
@@ -217,6 +223,10 @@ export const createTreeFilter = (
     list: (cap) => {
       let names: Set<string>;
       if (inRepo()) {
+        // `ls-files` can succeed without reading a linked .gitignore. Probe a
+        // root-level path first, even if tracked, without treating its being
+        // ignored as an error. Unrelated listing warnings remain harmless.
+        if (checkIgnore('.gitignore', true) === 'unknown') return null;
         // `git ls-files -co` lists tracked and untracked files, so uncommitted
         // work is in it, which is the whole point of `dev`.
         try {
