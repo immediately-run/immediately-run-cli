@@ -35,14 +35,14 @@
  * token is then handed out by `POST /pair`, to the user's own devices, for a
  * one-time code.
  *
- * The SSE watcher uses fs.watch(root, { recursive: true }) — native on macOS
- * and Windows; on Linux recursive watch requires Node >= 20.
+ * The SSE watcher uses native recursive fs.watch on macOS and Windows, and
+ * manages individual directory watches on Linux.
  */
 
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { Readable } from 'node:stream';
-import { watch as fsWatch, statSync, createReadStream } from 'node:fs';
+import { statSync, createReadStream } from 'node:fs';
 import * as path from 'node:path';
 
 import {
@@ -56,6 +56,7 @@ import { checkPeer, type PeerGateConfig } from './gitServe/peerGate.js';
 import { spendPairingCodeLocked } from './pairingCode.js';
 import { withDirLockAsync } from './privateDir.js';
 import { createTreeFilter, isHiddenByName } from './treeFilter.js';
+import { watchProject } from './devWatch.js';
 import { isAllowedHost, LOOPBACK_HOSTS, listenTracked, readCappedBody } from './localServer.js';
 import {
   type LlmUpstream,
@@ -727,17 +728,14 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
               res.write(`data: ${JSON.stringify({ eventType, path: `/${rel}` })}\n\n`);
             }
           };
-          const watcher = fsWatch(root, { recursive: true }, (eventType, filename) => {
-            if (!filename) return;
-            const rel = String(filename).split(path.sep).join('/');
+          const watcher = watchProject(root, (eventType, rel) => {
             // Cheap, subprocess-free drop of VCS/dependency noise on the hot path;
             // the gitignore check is deferred to the once-per-batch flush.
             if (isHiddenByName(rel)) return;
             pending.set(rel, eventType); // last write per path wins
             if (!timer) timer = setTimeout(flush, WATCH_COALESCE_MS);
-          });
-          watcher.on('error', (err: Error) => {
-            const message = err.message.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
+          }, (err) => {
+            const message = (err instanceof Error ? err.message : String(err)).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
             if (loggedWatchErrors.has(message)) return;
             loggedWatchErrors.add(message);
             console.error(`Could not watch a project path: ${message}`);

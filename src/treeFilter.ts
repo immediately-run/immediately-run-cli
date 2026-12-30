@@ -92,8 +92,8 @@ const filterEnv = (): NodeJS.ProcessEnv => {
 
 const gitArgs = (realRoot: string, args: readonly string[]): string[] => [
   '-C', realRoot,
-  // The ignore check does not need a file monitor, whose hook can write to stderr.
-  ...(args[0] === 'check-ignore' ? ['-c', 'core.fsmonitor=false'] : []),
+  // Neither ignore checks nor listings need a file monitor, whose hook can write to stderr.
+  ...(['check-ignore', 'ls-files'].includes(args[0]) ? ['-c', 'core.fsmonitor=false'] : []),
   ...args,
 ];
 
@@ -227,14 +227,18 @@ export const createTreeFilter = (
         // root-level path first, even if tracked, without treating its being
         // ignored as an error. Unrelated listing warnings remain harmless.
         if (checkIgnore('.gitignore', true) === 'unknown') return null;
-        // `git ls-files -co` lists tracked and untracked files, so uncommitted
-        // work is in it, which is the whole point of `dev`.
-        try {
-          names = new Set(runGit(realRoot, LS_FILES).split('\0').filter(Boolean));
-        } catch (e) {
-          logOnce(failureText(e));
+        // `-co` includes uncommitted work. Git can also succeed after skipping
+        // an unreadable nested ignore file. Check its exclude-file diagnostic
+        // in a fixed locale, not the unrelated "could not open directory"
+        // warning for a directory whose contents Git didn't list at all.
+        const options = gitOptions();
+        options.env.LC_ALL = 'C';
+        const { stdout, stderr, status, signal, error } = spawnSync('git', gitArgs(realRoot, LS_FILES), options);
+        if (error || status !== 0 || /^warning: unable to access '/m.test(stderr)) {
+          logOnce(failureText({ stderr, message: error?.message ?? `git ls-files exited with ${signal ?? status}` }));
           return null;
         }
+        names = new Set(stdout.split('\0').filter(Boolean));
       } else {
         names = new Set(walk(realRoot, '', []));
       }

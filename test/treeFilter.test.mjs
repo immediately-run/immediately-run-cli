@@ -18,6 +18,7 @@ import fs, {
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { startDevServer } from '../dist/devServer.js';
@@ -95,9 +96,10 @@ const serve = async (t, root, logs = []) => {
     port: 0,
   });
   t.after(() => handle.close());
-  const get = (path) =>
+  const get = (path, signal) =>
     fetch(`http://127.0.0.1:${handle.port}${path}`, {
       headers: { Authorization: `Bearer ${TOKEN}` },
+      signal,
     });
   return {
     logs,
@@ -263,6 +265,42 @@ test('a .gitignore git does not read is 503, not an unfiltered file', async (t) 
   assert.deepEqual(await dev.tree(), { status: 503, paths: [] });
 });
 
+test('a nested .gitignore git does not read is 503, not an unfiltered listing', async (t) => {
+  const root = tempDir(t, 'nested-ignore');
+  repo(root);
+  put(root, { 'ignore-rules': 'draft\n', 'sub/draft': SECRET, 'a.ts': 'a' });
+  const ignore = join(root, 'sub/.gitignore');
+  symlinkSync('../ignore-rules', ignore);
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/sub/draft')).status, 503);
+  assert.deepEqual(await dev.tree(), { status: 503, paths: [] });
+
+  rmSync(ignore);
+  writeFileSync(ignore, 'draft\n');
+  assert.equal((await dev.blob('/sub/draft')).status, 404);
+  assert.deepEqual(await dev.tree(), { status: 200, paths: ['/a.ts', '/ignore-rules', '/sub/.gitignore'] });
+});
+
+test('an unrelated git directory-scan warning does not prevent listing', async (t) => {
+  const root = tempDir(t, 'git-unreadable-directory');
+  repo(root);
+  put(root, { 'unreadable/file': SECRET, 'a.ts': 'a' });
+  const unreadable = join(root, 'unreadable');
+  chmodSync(unreadable, 0o000);
+  try {
+    const scan = spawnSync('git', ['-C', root, 'ls-files', '-co', '--exclude-standard'], {
+      encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' },
+    });
+    assert.equal(scan.status, 0, scan.stderr);
+    if (!scan.stderr && scan.stdout.includes('unreadable/file')) return t.skip('directory is still readable');
+    assert.match(scan.stderr, /could not open directory 'unreadable\/'/);
+    const dev = await serve(t, root);
+    assert.deepEqual(await dev.tree(), { status: 200, paths: ['/a.ts'] });
+  } finally {
+    chmodSync(unreadable, 0o700);
+  }
+});
+
 test('a broken fsmonitor hook does not affect what dev serves', async (t) => {
   const root = tempDir(t, 'fsmonitor');
   repo(root);
@@ -350,19 +388,25 @@ const withFs = async (replaced, body) => {
 
 test('watch errors are logged once each, and a later change reaches the open stream', async (t) => {
   const root = tempDir(t, 'watch-error');
-  put(root, { 'a.ts': 'a' });
+  put(root, { 'a.ts': 'a', 'child/b.ts': 'b', 'other/c.ts': 'c' });
   const dev = await serve(t, root);
   const { watch } = fs;
-  let watcher;
-  await withFs({ watch: (...args) => (watcher = watch(...args)) }, async () => {
+  const watchers = new Map();
+  await withFs({ watch: (dir, ...args) => {
+    const watcher = watch(dir, ...args);
+    watchers.set(dir, watcher);
+    return watcher;
+  } }, async () => {
     const res = await dev.get('/watch');
     assert.equal(res.status, 200);
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     try {
       const disappeared = new Error('ENOENT: directory disappeared');
-      watcher.emit('error', disappeared);
-      watcher.emit('error', disappeared);
-      watcher.emit('error', new Error('EACCES: directory unreadable'));
+      const child = watchers.get(process.platform === 'linux' ? join(root, 'child') : root);
+      const other = watchers.get(process.platform === 'linux' ? join(root, 'other') : root);
+      child.emit('error', disappeared);
+      other.emit('error', disappeared);
+      other.emit('error', new Error('EACCES: directory unreadable'));
       assert.equal(dev.logs.filter((line) => line.includes('ENOENT')).length, 1);
       assert.equal(dev.logs.filter((line) => line.includes('EACCES')).length, 1);
 
@@ -384,6 +428,48 @@ test('watch errors are logged once each, and a later change reaches the open str
       await reader.cancel();
     }
   });
+});
+
+test('Linux /watch survives a real child-watch permission error on the same connection', {
+  skip: process.platform !== 'linux' || process.getuid?.() === 0,
+}, async (t) => {
+  const root = tempDir(t, 'watch-real-error');
+  put(root, { 'a.ts': 'a' });
+  const logs = [];
+  const dev = await serve(t, root, logs);
+  const signal = AbortSignal.timeout(5000);
+  const res = await dev.get('/watch', signal);
+  assert.equal(res.status, 200);
+
+  const unreadable = join(root, 'unreadable');
+  mkdirSync(unreadable, { mode: 0o000 });
+  try {
+    // Wait until the child watch really failed before making the later edit.
+    while (!logs.some((line) => /EACCES.*unreadable/.test(line))) await delay(10, undefined, { signal });
+    mkdirSync(join(root, 'added'));
+    put(root, { 'added/new.ts': 'new' });
+    let buffer = '';
+    let sawNew = false;
+    for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      const events = buffer.split('\n\n');
+      buffer = events.pop();
+      for (const event of events) {
+        if (!event.startsWith('data: ')) continue;
+        const { path, eventType } = JSON.parse(event.slice(6));
+        if (path !== '/added/new.ts') continue;
+        if (!sawNew) {
+          sawNew = true;
+          put(root, { 'added/new.ts': 'edited after its directory was watched' });
+        } else if (eventType === 'change') {
+          return;
+        }
+      }
+    }
+    assert.fail('/watch ended without delivering the later edit');
+  } finally {
+    chmodSync(unreadable, 0o700);
+  }
 });
 
 test('without git, a folder that cannot be read is left out, and dev starts', async (t) => {
