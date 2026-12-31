@@ -44,7 +44,7 @@ export interface TreeFilter {
    *  overflow from a full list (LD2-5). Null when git cannot list them. */
   list(cap: number): TreeFile[] | null;
   /** The subset of changed paths that may be announced. */
-  announceable(rels: readonly string[]): string[];
+  announceable(rels: readonly string[], recovering?: boolean): string[];
 }
 
 const HIDDEN_NAMES: ReadonlySet<string> = new Set(['.git', 'node_modules']);
@@ -295,19 +295,18 @@ export const createTreeFilter = (
       return files.sort((a, b) => (a.path < b.path ? -1 : 1));
     },
 
-    announceable: (rels) => {
+    announceable: (rels, recovering = false) => {
       const named = rels.filter((rel) => !isHiddenByName(rel));
       if (!inRepo() || named.length === 0) return named;
-      let ignored: Set<string>;
-      try {
-        // One git run for the whole batch, however many events it holds (LD2-4).
-        const out = runGit(realRoot, ['check-ignore', '-z', '--stdin'], named.map(asName).join('\0') + '\0');
-        ignored = new Set(out.split('\0').filter(Boolean));
-      } catch {
-        // Exit 1 is "none is ignored". On a real failure the names are still
-        // announced: an event carries no content, and live reload must go on.
-        return named;
-      }
+      // One git run for the whole batch, however many events it holds (LD2-4).
+      const { error, stderr, status, stdout } = spawnSync('git', gitArgs(realRoot, ['check-ignore', '-z', '--stdin']),
+        gitOptions(named.map(asName).join('\0') + '\0'));
+      // Recovery replays unchanged names too. If Git cannot judge them, send
+      // only the root resync event rather than enumerating potentially ignored paths.
+      if (recovering && (error || stderr.trim() || (status !== 0 && status !== 1))) return [];
+      // Exit 1 means no ignored paths. Ordinary live events still fail open.
+      if (error || status !== 0) return named;
+      const ignored = new Set(stdout.split('\0').filter(Boolean));
       return named.filter((rel) => !ignored.has(asName(rel)));
     },
   };

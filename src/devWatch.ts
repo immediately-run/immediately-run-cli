@@ -46,6 +46,21 @@ export const watchProject = (
 
       const watcher = watch(dir, (eventType, name) => {
         if (dirs.get(rel)?.watcher !== watcher) return;
+        // Linux reports a move of the watched inode as a rename, often with
+        // the root's basename rather than an empty filename.
+        if (rel === '' && (eventType === 'rename' || !name)) {
+          let sameRoot = false;
+          try {
+            const now = lstatSync(dir, { throwIfNoEntry: false });
+            sameRoot = now?.isDirectory() === true && now.dev === st.dev && now.ino === st.ino;
+          } catch (err) {
+            onError(err);
+          }
+          if (!sameRoot) {
+            rearmRoot();
+            return;
+          }
+        }
         if (!name) {
           scan(rel, true);
           return;
@@ -59,8 +74,8 @@ export const watchProject = (
       watcher.on('error', (err) => {
         onError(err);
         if (dirs.get(rel)?.watcher !== watcher) return;
-        forget(rel);
-        if (rel === '') recoverRoot();
+        if (rel === '') rearmRoot();
+        else forget(rel);
       });
       scan(rel, announceEntries);
     } catch (err) {
@@ -84,13 +99,23 @@ export const watchProject = (
 
   // Unlike a child, the root has no parent watch to rediscover it. If it
   // cannot be rearmed immediately, retry without closing the SSE connection.
-  const recoverRoot = () => {
+  const recoverRoot = (announceEntries: boolean) => {
     rootRetry = undefined;
-    arm('', false);
-    if (!dirs.has('')) rootRetry = setTimeout(recoverRoot, ROOT_WATCH_RETRY_MS);
+    arm('', announceEntries);
+    if (!dirs.has('')) {
+      rootRetry = setTimeout(() => recoverRoot(true), ROOT_WATCH_RETRY_MS);
+    } else if (announceEntries) {
+      // The scan replays current paths (including possible same-size edits).
+      // A root rename also triggers a tree diff when only deletions occurred.
+      onChange('rename', '');
+    }
+  };
+  const rearmRoot = () => {
+    forget('');
+    recoverRoot(true);
   };
 
-  recoverRoot();
+  recoverRoot(false);
   return { close: () => {
     clearTimeout(rootRetry);
     forget('');

@@ -430,10 +430,48 @@ test('watch errors are logged once each, and a later change reaches the open str
   });
 });
 
-test('Linux /watch rearms the root on the same connection after a failed retry', {
+const waitForWatchPaths = async (reader, ...paths) => {
+  const pending = new Set(paths);
+  let buffer = '';
+  while (pending.size) {
+    const { value, done } = await reader.read();
+    if (done) assert.fail(`/watch ended before delivering ${[...pending].join(', ')}`);
+    buffer += value;
+    const events = buffer.split('\n\n');
+    buffer = events.pop();
+    for (const event of events) {
+      if (event.startsWith('data: ')) pending.delete(JSON.parse(event.slice(6)).path);
+    }
+  }
+};
+
+test('Linux /watch recovers from a real root replacement on the same connection', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const parent = tempDir(t, 'watch-root-replacement');
+  const root = join(parent, 'project');
+  put(root, { 'old.ts': 'old' });
+  const dev = await serve(t, root);
+  const res = await dev.get('/watch', AbortSignal.timeout(5000));
+  assert.equal(res.status, 200);
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    renameSync(root, join(parent, 'moved'));
+    mkdirSync(root);
+    // Even an empty replacement needs to trigger an index refresh for deletions.
+    await waitForWatchPaths(reader, '/');
+    put(root, { 'replacement.ts': 'written under the new inode' });
+    await waitForWatchPaths(reader, '/replacement.ts');
+  } finally {
+    await reader.cancel();
+  }
+});
+
+test('Linux /watch delivers edits made during and after a root retry on the same connection', {
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = tempDir(t, 'watch-root-error');
+  put(root, { 'existing.ts': 'before' });
   const dev = await serve(t, root);
   const { watch } = fs;
   let rootWatcher;
@@ -455,25 +493,20 @@ test('Linux /watch rearms the root on the same connection after a failed retry',
     try {
       failNext = true;
       original.emit('error', new Error('injected root watch error'));
-      while (rootWatcher === original) await delay(10, undefined, { signal });
+      assert.equal(rootWatcher, original);
       assert.ok(dev.logs.some((line) => line.includes('injected root watch setup failure')));
+      put(root, { 'during-retry.ts': 'added', 'existing.ts': 'edited' });
+      while (rootWatcher === original) await delay(10, undefined, { signal });
       put(root, { 'after.ts': 'changed after the root was rearmed' });
-
-      let buffer = '';
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) assert.fail('/watch ended without delivering the later edit');
-        buffer += value;
-        if (buffer.includes('"path":"/after.ts"')) break;
-      }
+      await waitForWatchPaths(reader, '/during-retry.ts', '/existing.ts', '/after.ts');
     } finally {
       await reader.cancel();
     }
   });
 });
 
-test('watch error diagnostics cap the number of remembered messages', async (t) => {
-  const root = tempDir(t, 'watch-error-cap');
+test('watch logs each new error once, including after 50 distinct errors', async (t) => {
+  const root = tempDir(t, 'watch-many-errors');
   const dev = await serve(t, root);
   const { watch } = fs;
   let watcher;
@@ -482,11 +515,10 @@ test('watch error diagnostics cap the number of remembered messages', async (t) 
     assert.equal(res.status, 200);
     const original = watcher;
     try {
+      for (let i = 0; i < 60; i++) original.emit('error', new Error(`path ${i}`));
       original.emit('error', new Error('path 0'));
-      original.emit('error', new Error('path 0'));
-      assert.equal(dev.logs.length, 1);
-      for (let i = 1; i < 60; i++) original.emit('error', new Error(`path ${i}`));
-      assert.equal(dev.logs.length, 50);
+      original.emit('error', new Error('path 59'));
+      assert.deepEqual(dev.logs, Array.from({ length: 60 }, (_, i) => `Could not watch a project path: path ${i}`));
     } finally {
       await res.body.cancel();
     }
@@ -693,6 +725,16 @@ test('announceable drops hidden and ignored names, and keeps the rest', (t) => {
     filter.announceable(['src/App.tsx', '.env', 'nested/.git/config', '.GIT/index', 'new.ts']),
     ['src/App.tsx', 'new.ts'],
   );
+});
+
+test('a watch recovery does not replay names Git cannot judge', (t) => {
+  const root = linkedProject(t);
+  const filter = createTreeFilter(root, () => {});
+  const names = ['src/App.tsx', '.env'];
+  assert.deepEqual(filter.announceable(names, true), ['src/App.tsx']);
+  renameSync(join(root, '.gitignore'), join(root, 'rules'));
+  symlinkSync('rules', join(root, '.gitignore'));
+  assert.deepEqual(filter.announceable(names, true), []);
 });
 
 test('the errors logged in one session are bounded, and hold no control characters', (t) => {
