@@ -2,6 +2,8 @@ import { watch, lstatSync, readdirSync, realpathSync, type FSWatcher } from 'nod
 import * as path from 'node:path';
 import { isHiddenByName } from './treeFilter.js';
 
+const ROOT_WATCH_RETRY_MS = 1000;
+
 /** Linux's recursive fs.watch creates child watches in its own event handler.
  *  A synchronous throw there (e.g. EACCES from inotify) escapes the outer
  *  watcher's error listener. Own that traversal so a failure is local to one
@@ -21,6 +23,7 @@ export const watchProject = (
 
   const realRoot = realpathSync.native(root);
   const dirs = new Map<string, { watcher: FSWatcher; dev: number; ino: number }>();
+  let rootRetry: ReturnType<typeof setTimeout> | undefined;
 
   const forget = (rel: string) => {
     if (!dirs.has(rel)) return;
@@ -54,8 +57,10 @@ export const watchProject = (
       });
       dirs.set(rel, { watcher, dev: st.dev, ino: st.ino });
       watcher.on('error', (err) => {
-        if (dirs.get(rel)?.watcher === watcher) forget(rel);
         onError(err);
+        if (dirs.get(rel)?.watcher !== watcher) return;
+        forget(rel);
+        if (rel === '') recoverRoot();
       });
       scan(rel, announceEntries);
     } catch (err) {
@@ -77,6 +82,17 @@ export const watchProject = (
     }
   };
 
-  arm('', false);
-  return { close: () => forget('') };
+  // Unlike a child, the root has no parent watch to rediscover it. If it
+  // cannot be rearmed immediately, retry without closing the SSE connection.
+  const recoverRoot = () => {
+    rootRetry = undefined;
+    arm('', false);
+    if (!dirs.has('')) rootRetry = setTimeout(recoverRoot, ROOT_WATCH_RETRY_MS);
+  };
+
+  recoverRoot();
+  return { close: () => {
+    clearTimeout(rootRetry);
+    forget('');
+  } };
 };

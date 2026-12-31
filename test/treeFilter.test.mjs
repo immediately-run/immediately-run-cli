@@ -430,6 +430,69 @@ test('watch errors are logged once each, and a later change reaches the open str
   });
 });
 
+test('Linux /watch rearms the root on the same connection after a failed retry', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const root = tempDir(t, 'watch-root-error');
+  const dev = await serve(t, root);
+  const { watch } = fs;
+  let rootWatcher;
+  let failNext = false;
+  const signal = AbortSignal.timeout(5000);
+  await withFs({ watch: (dir, ...args) => {
+    assert.equal(dir, root);
+    if (failNext) {
+      failNext = false;
+      throw new Error('injected root watch setup failure');
+    }
+    rootWatcher = watch(dir, ...args);
+    return rootWatcher;
+  } }, async () => {
+    const res = await dev.get('/watch', signal);
+    assert.equal(res.status, 200);
+    const original = rootWatcher;
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      failNext = true;
+      original.emit('error', new Error('injected root watch error'));
+      while (rootWatcher === original) await delay(10, undefined, { signal });
+      assert.ok(dev.logs.some((line) => line.includes('injected root watch setup failure')));
+      put(root, { 'after.ts': 'changed after the root was rearmed' });
+
+      let buffer = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) assert.fail('/watch ended without delivering the later edit');
+        buffer += value;
+        if (buffer.includes('"path":"/after.ts"')) break;
+      }
+    } finally {
+      await reader.cancel();
+    }
+  });
+});
+
+test('watch error diagnostics cap the number of remembered messages', async (t) => {
+  const root = tempDir(t, 'watch-error-cap');
+  const dev = await serve(t, root);
+  const { watch } = fs;
+  let watcher;
+  await withFs({ watch: (dir, ...args) => (watcher = watch(dir, ...args)) }, async () => {
+    const res = await dev.get('/watch');
+    assert.equal(res.status, 200);
+    const original = watcher;
+    try {
+      original.emit('error', new Error('path 0'));
+      original.emit('error', new Error('path 0'));
+      assert.equal(dev.logs.length, 1);
+      for (let i = 1; i < 60; i++) original.emit('error', new Error(`path ${i}`));
+      assert.equal(dev.logs.length, 50);
+    } finally {
+      await res.body.cancel();
+    }
+  });
+});
+
 test('Linux /watch survives a real child-watch permission error on the same connection', {
   skip: process.platform !== 'linux' || process.getuid?.() === 0,
 }, async (t) => {

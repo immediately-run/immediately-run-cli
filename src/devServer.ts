@@ -154,6 +154,7 @@ export const MAX_BLOB_BYTES = 25 * 1024 * 1024;
  *  before flushing, so a burst (npm install, branch switch) collapses to one
  *  batch with at most one gitignore subprocess. */
 export const WATCH_COALESCE_MS = 50;
+const MAX_LOGGED_WATCH_ERRORS = 50;
 
 // --- path scoping (after dev-fs resolveSafe) --------------------------------
 
@@ -736,7 +737,7 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
             if (!timer) timer = setTimeout(flush, WATCH_COALESCE_MS);
           }, (err) => {
             const message = (err instanceof Error ? err.message : String(err)).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ');
-            if (loggedWatchErrors.has(message)) return;
+            if (loggedWatchErrors.has(message) || loggedWatchErrors.size >= MAX_LOGGED_WATCH_ERRORS) return;
             loggedWatchErrors.add(message);
             console.error(`Could not watch a project path: ${message}`);
           });
