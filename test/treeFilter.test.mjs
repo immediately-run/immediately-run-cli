@@ -471,6 +471,13 @@ test('Linux /watch delivers edits made during and after a root retry on the same
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = tempDir(t, 'watch-root-error');
+  const dependency = tempDir(t, 'watch-submodule-source');
+  repo(dependency);
+  put(dependency, { 'index.ts': 'dependency' });
+  git(dependency, 'add', 'index.ts');
+  git(dependency, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--no-gpg-sign', '-qm', 'dependency');
+  repo(root);
+  git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', dependency, 'vendor/sub');
   put(root, { 'existing.ts': 'before' });
   const dev = await serve(t, root);
   const { watch } = fs;
@@ -478,7 +485,7 @@ test('Linux /watch delivers edits made during and after a root retry on the same
   let failNext = false;
   const signal = AbortSignal.timeout(5000);
   await withFs({ watch: (dir, ...args) => {
-    assert.equal(dir, root);
+    if (dir !== root) return watch(dir, ...args);
     if (failNext) {
       failNext = false;
       throw new Error('injected root watch setup failure');

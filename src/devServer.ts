@@ -713,8 +713,8 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
           // LD2-4: coalesce bursts. Buffer events (rel → latest eventType) and
           // flush on a ≥WATCH_COALESCE_MS timer; the cheap VCS-noise filter runs
           // per event (no subprocess), but the gitignore check runs at most ONCE
-          // per batch (a single `git check-ignore`), bounding subprocess spawns to
-          // O(1) per window regardless of how many events the burst delivered.
+          // per batch (a single `git check-ignore` for normal events, or the tree
+          // filter's listing on recovery), bounding subprocess spawns to O(1).
           const pending = new Map<string, string>();
           let timer: ReturnType<typeof setTimeout> | undefined;
           const flush = () => {

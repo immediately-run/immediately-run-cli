@@ -202,7 +202,7 @@ export const createTreeFilter = (
     return inRepo() ? checkIgnore(rel) : 'visible';
   };
 
-  return {
+  const filter: TreeFilter = {
     get inRepo() {
       return inRepo();
     },
@@ -298,18 +298,25 @@ export const createTreeFilter = (
     announceable: (rels, recovering = false) => {
       const named = rels.filter((rel) => !isHiddenByName(rel));
       if (!inRepo() || named.length === 0) return named;
+      if (recovering) {
+        // A recovery scan can include paths inside a submodule. check-ignore
+        // rejects the entire batch in that case. Use the same visible files
+        // as /tree instead; on listing failure only the root resync is sent.
+        const files = filter.list(Infinity);
+        if (files === null) return [];
+        const visible = new Set(files.map(({ path }) => path.slice(1)));
+        return named.filter((rel) => visible.has(rel));
+      }
       // One git run for the whole batch, however many events it holds (LD2-4).
-      const { error, stderr, status, stdout } = spawnSync('git', gitArgs(realRoot, ['check-ignore', '-z', '--stdin']),
+      const { error, status, stdout } = spawnSync('git', gitArgs(realRoot, ['check-ignore', '-z', '--stdin']),
         gitOptions(named.map(asName).join('\0') + '\0'));
-      // Recovery replays unchanged names too. If Git cannot judge them, send
-      // only the root resync event rather than enumerating potentially ignored paths.
-      if (recovering && (error || stderr.trim() || (status !== 0 && status !== 1))) return [];
       // Exit 1 means no ignored paths. Ordinary live events still fail open.
       if (error || status !== 0) return named;
       const ignored = new Set(stdout.split('\0').filter(Boolean));
       return named.filter((rel) => !ignored.has(asName(rel)));
     },
   };
+  return filter;
 };
 
 /**
