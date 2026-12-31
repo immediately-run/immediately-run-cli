@@ -16,7 +16,7 @@
  * verdict is `unknown`, and the server answers 503.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 
@@ -44,7 +44,7 @@ export interface TreeFilter {
    *  overflow from a full list (LD2-5). Null when git cannot list them. */
   list(cap: number): TreeFile[] | null;
   /** The subset of changed paths that may be announced. */
-  announceable(rels: readonly string[]): string[];
+  announceable(rels: readonly string[], recovering?: boolean): string[];
 }
 
 const HIDDEN_NAMES: ReadonlySet<string> = new Set(['.git', 'node_modules']);
@@ -83,35 +83,36 @@ const MISLEADING_ENV = [
 const filterEnv = (): NodeJS.ProcessEnv => {
   const env = { ...process.env };
   for (const name of MISLEADING_ENV) delete env[name];
-  // `GIT_TRACE` and its like write to stderr, which `saysNotIgnored` must find empty.
+  // Diagnostics must not be mistaken for an unreadable ignore file.
   for (const name of Object.keys(env)) if (name.startsWith('GIT_TRACE')) delete env[name];
+  // Trace2 can also be enabled in the user's Git config; unset is not enough.
+  env.GIT_TRACE2 = env.GIT_TRACE2_PERF = env.GIT_TRACE2_EVENT = '0';
   return env;
 };
 
-/** Runs git in the served folder. */
+const gitArgs = (realRoot: string, args: readonly string[]): string[] => [
+  '-C', realRoot,
+  // Neither ignore checks nor listings need a file monitor, whose hook can write to stderr.
+  ...(['check-ignore', 'ls-files'].includes(args[0]) ? ['-c', 'core.fsmonitor=false'] : []),
+  ...args,
+];
+
+const gitOptions = (input?: string) => ({
+  encoding: 'utf8' as const,
+  env: filterEnv(),
+  input,
+  stdio: 'pipe' as const,
+  maxBuffer: 256 * 1024 * 1024,
+});
+
 const runGit = (realRoot: string, args: readonly string[], input?: string): string =>
-  execFileSync('git', ['-C', realRoot, ...args], {
-    encoding: 'utf8',
-    env: filterEnv(),
-    input,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    maxBuffer: 256 * 1024 * 1024,
-  });
+  execFileSync('git', gitArgs(realRoot, args), gitOptions(input));
 
 /** A path as `check-ignore` must be given it: the leading `./` keeps a name such as
  *  `:(top)x` a name. (The command refuses `--literal-pathspecs`.) */
 const asName = (rel: string): string => (rel === '' ? '' : `./${rel}`);
 
 const LS_FILES = ['ls-files', '-co', '--exclude-standard', '-z'];
-
-const exitStatus = (e: unknown): number | null =>
-  (e as { status?: number | null } | null)?.status ?? null;
-
-/** Whether a failed `check-ignore` is git's answer "not ignored". That is exit 1, but so
- *  is a `git` that cannot start, as on a Mac without its developer tools. Such a one says
- *  why. So does a git that could not read a `.gitignore`. */
-const saysNotIgnored = (e: unknown): boolean =>
-  exitStatus(e) === 1 && String((e as { stderr?: string | Buffer }).stderr ?? '').trim() === '';
 
 /** What a failed git run said, on one line, safe to print to a terminal. */
 const failureText = (e: unknown): string => {
@@ -183,20 +184,25 @@ export const createTreeFilter = (
     log(`Could not check .gitignore, so nothing was served for this request: ${text}`);
   };
 
-  const judge = (rel: string): PathVerdict => {
-    if (isHiddenByName(rel)) return 'hidden';
-    if (!inRepo()) return 'visible';
-    try {
-      runGit(realRoot, ['check-ignore', '-q', '--', asName(rel)]);
-      return 'hidden'; // exit 0
-    } catch (e) {
-      if (saysNotIgnored(e)) return 'visible';
-      logOnce(failureText(e));
-      return 'unknown';
+  const checkIgnore = (rel: string, probe = false): PathVerdict => {
+    const args = ['check-ignore', '-q', ...(probe ? ['--no-index'] : []), '--', asName(rel)];
+    const { error, stderr, status, signal } = spawnSync('git', gitArgs(realRoot, args), gitOptions());
+    // Exit 1 alone can mean git could not start, and even exit 0 can warn that
+    // an ignore file could not be read. Inspect stderr on both paths.
+    if (!error && !stderr.trim()) {
+      if (status === 0) return 'hidden';
+      if (status === 1) return 'visible';
     }
+    logOnce(failureText({ stderr, message: error?.message ?? `git check-ignore exited with ${signal ?? status}` }));
+    return 'unknown';
   };
 
-  return {
+  const judge = (rel: string): PathVerdict => {
+    if (isHiddenByName(rel)) return 'hidden';
+    return inRepo() ? checkIgnore(rel) : 'visible';
+  };
+
+  const filter: TreeFilter = {
     get inRepo() {
       return inRepo();
     },
@@ -217,14 +223,22 @@ export const createTreeFilter = (
     list: (cap) => {
       let names: Set<string>;
       if (inRepo()) {
-        // `git ls-files -co` lists tracked and untracked files, so uncommitted
-        // work is in it, which is the whole point of `dev`.
-        try {
-          names = new Set(runGit(realRoot, LS_FILES).split('\0').filter(Boolean));
-        } catch (e) {
-          logOnce(failureText(e));
+        // `ls-files` can succeed without reading a linked .gitignore. Probe a
+        // root-level path first, even if tracked, without treating its being
+        // ignored as an error. Unrelated listing warnings remain harmless.
+        if (checkIgnore('.gitignore', true) === 'unknown') return null;
+        // `-co` includes uncommitted work. Git can also succeed after skipping
+        // an unreadable nested ignore file. Check its exclude-file diagnostic
+        // in a fixed locale, not the unrelated "could not open directory"
+        // warning for a directory whose contents Git didn't list at all.
+        const options = gitOptions();
+        options.env.LC_ALL = 'C';
+        const { stdout, stderr, status, signal, error } = spawnSync('git', gitArgs(realRoot, LS_FILES), options);
+        if (error || status !== 0 || /^warning: unable to access '/m.test(stderr)) {
+          logOnce(failureText({ stderr, message: error?.message ?? `git ls-files exited with ${signal ?? status}` }));
           return null;
         }
+        names = new Set(stdout.split('\0').filter(Boolean));
       } else {
         names = new Set(walk(realRoot, '', []));
       }
@@ -281,22 +295,28 @@ export const createTreeFilter = (
       return files.sort((a, b) => (a.path < b.path ? -1 : 1));
     },
 
-    announceable: (rels) => {
+    announceable: (rels, recovering = false) => {
       const named = rels.filter((rel) => !isHiddenByName(rel));
       if (!inRepo() || named.length === 0) return named;
-      let ignored: Set<string>;
-      try {
-        // One git run for the whole batch, however many events it holds (LD2-4).
-        const out = runGit(realRoot, ['check-ignore', '-z', '--stdin'], named.map(asName).join('\0') + '\0');
-        ignored = new Set(out.split('\0').filter(Boolean));
-      } catch {
-        // Exit 1 is "none is ignored". On a real failure the names are still
-        // announced: an event carries no content, and live reload must go on.
-        return named;
+      if (recovering) {
+        // A recovery scan can include paths inside a submodule. check-ignore
+        // rejects the entire batch in that case. Use the same visible files
+        // as /tree instead; on listing failure only the root resync is sent.
+        const files = filter.list(Infinity);
+        if (files === null) return [];
+        const visible = new Set(files.map(({ path }) => path.slice(1)));
+        return named.filter((rel) => visible.has(rel));
       }
+      // One git run for the whole batch, however many events it holds (LD2-4).
+      const { error, status, stdout } = spawnSync('git', gitArgs(realRoot, ['check-ignore', '-z', '--stdin']),
+        gitOptions(named.map(asName).join('\0') + '\0'));
+      // Exit 1 means no ignored paths. Ordinary live events still fail open.
+      if (error || status !== 0) return named;
+      const ignored = new Set(stdout.split('\0').filter(Boolean));
       return named.filter((rel) => !ignored.has(asName(rel)));
     },
   };
+  return filter;
 };
 
 /**

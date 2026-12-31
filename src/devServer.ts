@@ -35,14 +35,14 @@
  * token is then handed out by `POST /pair`, to the user's own devices, for a
  * one-time code.
  *
- * The SSE watcher uses fs.watch(root, { recursive: true }) — native on macOS
- * and Windows; on Linux recursive watch requires Node >= 20.
+ * The SSE watcher uses native recursive fs.watch on macOS and Windows, and
+ * manages individual directory watches on Linux.
  */
 
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { Readable } from 'node:stream';
-import { watch as fsWatch, statSync, createReadStream } from 'node:fs';
+import { statSync, createReadStream } from 'node:fs';
 import * as path from 'node:path';
 
 import {
@@ -56,6 +56,7 @@ import { checkPeer, type PeerGateConfig } from './gitServe/peerGate.js';
 import { spendPairingCodeLocked } from './pairingCode.js';
 import { withDirLockAsync } from './privateDir.js';
 import { createTreeFilter, isHiddenByName } from './treeFilter.js';
+import { watchProject } from './devWatch.js';
 import { isAllowedHost, LOOPBACK_HOSTS, listenTracked, readCappedBody } from './localServer.js';
 import {
   type LlmUpstream,
@@ -285,6 +286,7 @@ const readJsonBody = async (
 export const startDevServer = async (opts: DevServerOptions): Promise<DevServerHandle> => {
   const root = path.resolve(opts.root);
   const filter = createTreeFilter(root);
+  const loggedWatchErrors = new Set<string>();
   const maxTreeEntries = opts.maxTreeEntries ?? MAX_TREE_ENTRIES;
   const maxBlobBytes = opts.maxBlobBytes ?? MAX_BLOB_BYTES;
 
@@ -708,6 +710,38 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
           return;
         }
         case '/watch': {
+          // LD2-4: coalesce bursts. Buffer events (rel → latest eventType) and
+          // flush on a ≥WATCH_COALESCE_MS timer; the cheap VCS-noise filter runs
+          // per event (no subprocess), but the gitignore check runs at most ONCE
+          // per batch (a single `git check-ignore` for normal events, or the tree
+          // filter's listing on recovery), bounding subprocess spawns to O(1).
+          const pending = new Map<string, string>();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const flush = () => {
+            timer = undefined;
+            if (pending.size === 0) return;
+            const batch = [...pending];
+            const recovering = pending.has('');
+            pending.clear();
+            const shown = new Set(filter.announceable(batch.map(([rel]) => rel).filter(Boolean), recovering));
+            for (const [rel, eventType] of batch) {
+              // The root itself is the resync signal, not a path to check in Git.
+              if (rel !== '' && !shown.has(rel)) continue;
+              res.write(`data: ${JSON.stringify({ eventType, path: `/${rel}` })}\n\n`);
+            }
+          };
+          const watcher = watchProject(root, (eventType, rel) => {
+            // Cheap, subprocess-free drop of VCS/dependency noise on the hot path;
+            // the gitignore check is deferred to the once-per-batch flush.
+            if (isHiddenByName(rel)) return;
+            pending.set(rel, eventType); // last write per path wins
+            if (!timer) timer = setTimeout(flush, WATCH_COALESCE_MS);
+          }, (err) => {
+            const message = err instanceof Error ? err.message : String(err);
+            if (loggedWatchErrors.has(message)) return;
+            loggedWatchErrors.add(message);
+            console.error(`Could not watch a project path: ${message.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')}`);
+          });
           res.writeHead(200, {
             'Content-Type': 'text/event-stream',
             'Cache-Control': 'no-cache',
@@ -715,33 +749,6 @@ export const startDevServer = async (opts: DevServerOptions): Promise<DevServerH
             ...cors,
           });
           res.write('retry: 1000\n\n');
-          // LD2-4: coalesce bursts. Buffer events (rel → latest eventType) and
-          // flush on a ≥WATCH_COALESCE_MS timer; the cheap VCS-noise filter runs
-          // per event (no subprocess), but the gitignore check runs at most ONCE
-          // per batch (a single `git check-ignore`), bounding subprocess spawns to
-          // O(1) per window regardless of how many events the burst delivered.
-          const pending = new Map<string, string>();
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          const flush = () => {
-            timer = undefined;
-            if (pending.size === 0) return;
-            const batch = [...pending];
-            pending.clear();
-            const shown = new Set(filter.announceable(batch.map(([rel]) => rel)));
-            for (const [rel, eventType] of batch) {
-              if (!shown.has(rel)) continue;
-              res.write(`data: ${JSON.stringify({ eventType, path: `/${rel}` })}\n\n`);
-            }
-          };
-          const watcher = fsWatch(root, { recursive: true }, (eventType, filename) => {
-            if (!filename) return;
-            const rel = String(filename).split(path.sep).join('/');
-            // Cheap, subprocess-free drop of VCS/dependency noise on the hot path;
-            // the gitignore check is deferred to the once-per-batch flush.
-            if (isHiddenByName(rel)) return;
-            pending.set(rel, eventType); // last write per path wins
-            if (!timer) timer = setTimeout(flush, WATCH_COALESCE_MS);
-          });
           const heartbeat = setInterval(() => res.write(': hb\n\n'), 30000);
           req.on('close', () => {
             clearInterval(heartbeat);

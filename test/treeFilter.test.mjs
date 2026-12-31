@@ -18,6 +18,7 @@ import fs, {
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { startDevServer } from '../dist/devServer.js';
@@ -95,12 +96,14 @@ const serve = async (t, root, logs = []) => {
     port: 0,
   });
   t.after(() => handle.close());
-  const get = (path) =>
+  const get = (path, signal) =>
     fetch(`http://127.0.0.1:${handle.port}${path}`, {
       headers: { Authorization: `Bearer ${TOKEN}` },
+      signal,
     });
   return {
     logs,
+    get,
     blob: async (path) => {
       const res = await get(`/blob?path=${encodeURIComponent(path)}`);
       return { status: res.status, body: await res.text() };
@@ -254,7 +257,80 @@ test('a .gitignore git does not read is 503, not an unfiltered file', async (t) 
   repo(root);
   put(root, { 'shared/ignore': '.env\n', '.env': SECRET });
   symlinkSync('shared/ignore', join(root, '.gitignore')); // git refuses to follow it, and says so
-  assert.equal((await (await serve(t, root)).blob('/.env')).status, 503);
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/.env')).status, 503);
+  assert.deepEqual(await dev.tree(), { status: 503, paths: [] });
+  // The probe can match an ignore rule and still warn on stderr with exit 0.
+  put(root, { '.git/info/exclude': '.gitignore\n' });
+  assert.deepEqual(await dev.tree(), { status: 503, paths: [] });
+});
+
+test('a nested .gitignore git does not read is 503, not an unfiltered listing', async (t) => {
+  const root = tempDir(t, 'nested-ignore');
+  repo(root);
+  put(root, { 'ignore-rules': 'draft\n', 'sub/draft': SECRET, 'a.ts': 'a' });
+  const ignore = join(root, 'sub/.gitignore');
+  symlinkSync('../ignore-rules', ignore);
+  const dev = await serve(t, root);
+  assert.equal((await dev.blob('/sub/draft')).status, 503);
+  assert.deepEqual(await dev.tree(), { status: 503, paths: [] });
+
+  rmSync(ignore);
+  writeFileSync(ignore, 'draft\n');
+  assert.equal((await dev.blob('/sub/draft')).status, 404);
+  assert.deepEqual(await dev.tree(), { status: 200, paths: ['/a.ts', '/ignore-rules', '/sub/.gitignore'] });
+});
+
+test('an unrelated git directory-scan warning does not prevent listing', async (t) => {
+  const root = tempDir(t, 'git-unreadable-directory');
+  repo(root);
+  put(root, { 'unreadable/file': SECRET, 'a.ts': 'a' });
+  const unreadable = join(root, 'unreadable');
+  chmodSync(unreadable, 0o000);
+  try {
+    const scan = spawnSync('git', ['-C', root, 'ls-files', '-co', '--exclude-standard'], {
+      encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' },
+    });
+    assert.equal(scan.status, 0, scan.stderr);
+    if (!scan.stderr && scan.stdout.includes('unreadable/file')) return t.skip('directory is still readable');
+    assert.match(scan.stderr, /could not open directory 'unreadable\/'/);
+    const dev = await serve(t, root);
+    assert.deepEqual(await dev.tree(), { status: 200, paths: ['/a.ts'] });
+  } finally {
+    chmodSync(unreadable, 0o700);
+  }
+});
+
+test('a broken fsmonitor hook does not affect what dev serves', async (t) => {
+  const root = tempDir(t, 'fsmonitor');
+  repo(root);
+  put(root, { '.gitignore': '*\n!a.ts\n', '.env': SECRET, 'a.ts': 'a' });
+  const dev = await serve(t, root);
+  const expected = { status: 200, paths: ['/a.ts'] };
+  assert.deepEqual(await dev.tree(), expected);
+  git(root, 'config', 'core.fsmonitor', join(root, 'missing-hook'));
+  assert.deepEqual(await dev.blob('/a.ts'), { status: 200, body: 'a' });
+  assert.equal((await dev.blob('/.env')).status, 404);
+  assert.deepEqual(await dev.tree(), expected);
+  assert.deepEqual(dev.logs, []);
+});
+
+test('git Trace2 targets in global config do not affect what dev serves', async (t) => {
+  const root = tempDir(t, 'trace2');
+  repo(root);
+  put(root, { '.gitignore': '*\n!a.ts\n', '.env': SECRET, 'a.ts': 'a' });
+  const home = tempDir(t, 'trace2-global');
+  setEnv(t, { GIT_CONFIG_GLOBAL: join(home, 'config') });
+  const dev = await serve(t, root);
+  for (const target of ['normalTarget', 'perfTarget', 'eventTarget']) {
+    await t.test(target, async () => {
+      put(home, { config: `[trace2]\n${target} = 2\n` });
+      assert.equal((await dev.blob('/a.ts')).status, 200);
+      assert.equal((await dev.blob('/.env')).status, 404);
+      assert.deepEqual(await dev.tree(), { status: 200, paths: ['/a.ts'] });
+    });
+  }
+  assert.deepEqual(dev.logs, []);
 });
 
 test('no inherited variable changes what git answers', async (t) => {
@@ -310,6 +386,194 @@ const withFs = async (replaced, body) => {
   }
 };
 
+test('watch errors are logged once each, and a later change reaches the open stream', async (t) => {
+  const root = tempDir(t, 'watch-error');
+  put(root, { 'a.ts': 'a', 'child/b.ts': 'b', 'other/c.ts': 'c' });
+  const dev = await serve(t, root);
+  const { watch } = fs;
+  const watchers = new Map();
+  await withFs({ watch: (dir, ...args) => {
+    const watcher = watch(dir, ...args);
+    watchers.set(dir, watcher);
+    return watcher;
+  } }, async () => {
+    const res = await dev.get('/watch');
+    assert.equal(res.status, 200);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      const disappeared = new Error('ENOENT: directory disappeared');
+      const child = watchers.get(process.platform === 'linux' ? join(root, 'child') : root);
+      const other = watchers.get(process.platform === 'linux' ? join(root, 'other') : root);
+      child.emit('error', disappeared);
+      other.emit('error', disappeared);
+      other.emit('error', new Error('EACCES: directory unreadable'));
+      assert.equal(dev.logs.filter((line) => line.includes('ENOENT')).length, 1);
+      assert.equal(dev.logs.filter((line) => line.includes('EACCES')).length, 1);
+
+      put(root, { 'a.ts': 'changed after the errors' });
+      const change = async () => {
+        let body = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) return null;
+          body += value;
+          const event = body.match(/data: (.*)\n\n/);
+          if (event) return JSON.parse(event[1]);
+        }
+      };
+      const timeout = AbortSignal.timeout(5000);
+      timeout.addEventListener('abort', () => void reader.cancel(), { once: true });
+      assert.equal((await change())?.path, '/a.ts');
+    } finally {
+      await reader.cancel();
+    }
+  });
+});
+
+const waitForWatchPaths = async (reader, ...paths) => {
+  const pending = new Set(paths);
+  let buffer = '';
+  while (pending.size) {
+    const { value, done } = await reader.read();
+    if (done) assert.fail(`/watch ended before delivering ${[...pending].join(', ')}`);
+    buffer += value;
+    const events = buffer.split('\n\n');
+    buffer = events.pop();
+    for (const event of events) {
+      if (event.startsWith('data: ')) pending.delete(JSON.parse(event.slice(6)).path);
+    }
+  }
+};
+
+test('Linux /watch recovers from a real root replacement on the same connection', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const parent = tempDir(t, 'watch-root-replacement');
+  const root = join(parent, 'project');
+  put(root, { 'old.ts': 'old' });
+  const dev = await serve(t, root);
+  const res = await dev.get('/watch', AbortSignal.timeout(5000));
+  assert.equal(res.status, 200);
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    renameSync(root, join(parent, 'moved'));
+    mkdirSync(root);
+    // Even an empty replacement needs to trigger an index refresh for deletions.
+    await waitForWatchPaths(reader, '/');
+    put(root, { 'replacement.ts': 'written under the new inode' });
+    await waitForWatchPaths(reader, '/replacement.ts');
+  } finally {
+    await reader.cancel();
+  }
+});
+
+test('Linux /watch delivers edits made during and after a root retry on the same connection', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const root = tempDir(t, 'watch-root-error');
+  const dependency = tempDir(t, 'watch-submodule-source');
+  repo(dependency);
+  put(dependency, { 'index.ts': 'dependency' });
+  git(dependency, 'add', 'index.ts');
+  git(dependency, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--no-gpg-sign', '-qm', 'dependency');
+  repo(root);
+  git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', dependency, 'vendor/sub');
+  put(root, { 'existing.ts': 'before' });
+  const dev = await serve(t, root);
+  const { watch } = fs;
+  let rootWatcher;
+  let failNext = false;
+  const signal = AbortSignal.timeout(5000);
+  await withFs({ watch: (dir, ...args) => {
+    if (dir !== root) return watch(dir, ...args);
+    if (failNext) {
+      failNext = false;
+      throw new Error('injected root watch setup failure');
+    }
+    rootWatcher = watch(dir, ...args);
+    return rootWatcher;
+  } }, async () => {
+    const res = await dev.get('/watch', signal);
+    assert.equal(res.status, 200);
+    const original = rootWatcher;
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      failNext = true;
+      original.emit('error', new Error('injected root watch error'));
+      assert.equal(rootWatcher, original);
+      assert.ok(dev.logs.some((line) => line.includes('injected root watch setup failure')));
+      put(root, { 'during-retry.ts': 'added', 'existing.ts': 'edited' });
+      while (rootWatcher === original) await delay(10, undefined, { signal });
+      put(root, { 'after.ts': 'changed after the root was rearmed' });
+      await waitForWatchPaths(reader, '/during-retry.ts', '/existing.ts', '/after.ts');
+    } finally {
+      await reader.cancel();
+    }
+  });
+});
+
+test('watch logs each new error once, including after 50 distinct errors', async (t) => {
+  const root = tempDir(t, 'watch-many-errors');
+  const dev = await serve(t, root);
+  const { watch } = fs;
+  let watcher;
+  await withFs({ watch: (dir, ...args) => (watcher = watch(dir, ...args)) }, async () => {
+    const res = await dev.get('/watch');
+    assert.equal(res.status, 200);
+    const original = watcher;
+    try {
+      for (let i = 0; i < 60; i++) original.emit('error', new Error(`path ${i}`));
+      original.emit('error', new Error('path 0'));
+      original.emit('error', new Error('path 59'));
+      assert.deepEqual(dev.logs, Array.from({ length: 60 }, (_, i) => `Could not watch a project path: path ${i}`));
+    } finally {
+      await res.body.cancel();
+    }
+  });
+});
+
+test('Linux /watch survives a real child-watch permission error on the same connection', {
+  skip: process.platform !== 'linux' || process.getuid?.() === 0,
+}, async (t) => {
+  const root = tempDir(t, 'watch-real-error');
+  put(root, { 'a.ts': 'a' });
+  const logs = [];
+  const dev = await serve(t, root, logs);
+  const signal = AbortSignal.timeout(5000);
+  const res = await dev.get('/watch', signal);
+  assert.equal(res.status, 200);
+
+  const unreadable = join(root, 'unreadable');
+  mkdirSync(unreadable, { mode: 0o000 });
+  try {
+    // Wait until the child watch really failed before making the later edit.
+    while (!logs.some((line) => /EACCES.*unreadable/.test(line))) await delay(10, undefined, { signal });
+    mkdirSync(join(root, 'added'));
+    put(root, { 'added/new.ts': 'new' });
+    let buffer = '';
+    let sawNew = false;
+    for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      const events = buffer.split('\n\n');
+      buffer = events.pop();
+      for (const event of events) {
+        if (!event.startsWith('data: ')) continue;
+        const { path, eventType } = JSON.parse(event.slice(6));
+        if (path !== '/added/new.ts') continue;
+        if (!sawNew) {
+          sawNew = true;
+          put(root, { 'added/new.ts': 'edited after its directory was watched' });
+        } else if (eventType === 'change') {
+          return;
+        }
+      }
+    }
+    assert.fail('/watch ended without delivering the later edit');
+  } finally {
+    chmodSync(unreadable, 0o700);
+  }
+});
+
 test('without git, a folder that cannot be read is left out, and dev starts', async (t) => {
   const root = tempDir(t, 'unreadable');
   put(root, { 'a.ts': 'a', 'data/db': 'x', 'mac.ts.net.key': SECRET });
@@ -331,7 +595,17 @@ test('a search for keys that fails does not stop dev', async (t) => {
   const fail = () => {
     throw new Error('EIO');
   };
-  assert.deepEqual(await withFs({ readdirSync: fail }, () => leftoverTlsKeys(root)), []);
+  assert.equal(await withFs({ readdirSync: fail }, () => leftoverTlsKeys(root)), null);
+});
+
+test('dev warns once when git cannot search for leftover TLS keys', (t) => {
+  const root = tempDir(t, 'failed-key-search');
+  repo(root);
+  put(root, { '.git/config': 'not a config [' });
+  // A bad port stops the CLI after startup checks without waiting for a signal.
+  const run = spawnSync(process.execPath, [CLI_ENTRY, 'dev', root, '--port', 'none'], { encoding: 'utf8' });
+  assert.match(run.stderr, /Invalid --port/);
+  assert.equal(run.stderr.match(/Could not search for leftover TLS keys/g)?.length, 1);
 });
 
 /** A disk under `root` that takes two spellings of a name for one file, as a Mac's does.
@@ -458,6 +732,16 @@ test('announceable drops hidden and ignored names, and keeps the rest', (t) => {
     filter.announceable(['src/App.tsx', '.env', 'nested/.git/config', '.GIT/index', 'new.ts']),
     ['src/App.tsx', 'new.ts'],
   );
+});
+
+test('a watch recovery does not replay names Git cannot judge', (t) => {
+  const root = linkedProject(t);
+  const filter = createTreeFilter(root, () => {});
+  const names = ['src/App.tsx', '.env'];
+  assert.deepEqual(filter.announceable(names, true), ['src/App.tsx']);
+  renameSync(join(root, '.gitignore'), join(root, 'rules'));
+  symlinkSync('rules', join(root, '.gitignore'));
+  assert.deepEqual(filter.announceable(names, true), []);
 });
 
 test('the errors logged in one session are bounded, and hold no control characters', (t) => {

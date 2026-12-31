@@ -55,14 +55,14 @@ export const ensureProjectDir = (root: string): string => {
 };
 
 /** TLS keys an earlier version of `dev` left where this one would serve them, relative
- *  to the root. At any depth: `dev packages/app` made its key in that folder. */
-export const leftoverTlsKeys = (root: string): string[] => {
-  let served: TreeFile[];
+ *  to the root. At any depth: `dev packages/app` made its key in that folder.
+ *  Null means the search failed, not that there are no keys. */
+export const leftoverTlsKeys = (root: string): string[] | null => {
+  let served: TreeFile[] | null;
   try {
-    served = createTreeFilter(root, () => {}).list(Infinity) ?? [];
+    served = createTreeFilter(root, () => {}).list(Infinity);
   } catch {
-    served = []; // a search that fails must not stop `dev`
+    return null; // a search that fails must not stop `dev`
   }
-  // Nothing is asked for yet, so a git that fails here is not reported here.
-  return served.map((file) => file.path.slice(1)).filter((path) => path.toLowerCase().endsWith('.ts.net.key'));
+  return served?.map((file) => file.path.slice(1)).filter((path) => path.toLowerCase().endsWith('.ts.net.key')) ?? null;
 };

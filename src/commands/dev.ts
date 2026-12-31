@@ -394,7 +394,11 @@ export const runDev = async (args: ParsedArgs): Promise<number> => {
   const root = projectRoot(args.positionals[0]);
   const ignoredRoot = ignoredRootProblem(root);
   if (ignoredRoot !== null) throw new Error(ignoredRoot);
-  for (const name of leftoverTlsKeys(root)) {
+  const keys = leftoverTlsKeys(root);
+  if (keys === null) {
+    console.error('warning: Could not search for leftover TLS keys. Check the project for .ts.net.key files.');
+  }
+  for (const name of keys ?? []) {
     console.error(
       `warning: ${join(root, name)} looks like a TLS key an earlier version of dev left in the ` +
         'project, where the page can read it. Delete it and its .crt; dev keeps its own elsewhere now.',
